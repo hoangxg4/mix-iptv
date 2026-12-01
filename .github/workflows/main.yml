@@ -29,12 +29,17 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # Cài uv (kèm cache dependency) thay cho `pip install uv` mỗi lần chạy
+      # uv + cache tăng tốc cài đặt; Python hệ thống do actions/setup-python cấp
+      # (setup-uv's python-version chỉ tạo Python managed, `--system` sẽ fail)
       - name: Set up uv
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
           cache-dependency-glob: pyproject.toml
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
           python-version: '3.12'
 
       - name: Install dependencies
