@@ -50,6 +50,10 @@ class Cache:
         self.cache_dir = cache_dir
         self.default_ttl = default_ttl
         self._meta = {}  # in-memory index: key -> {path, expires_at}
+        # Concurrent writers (EPG fetches, source fetches) share both the dict
+        # and the _meta.json file; without this lock json.dump() could iterate
+        # the dict while another task mutated it ("dictionary changed size").
+        self._write_lock = asyncio.Lock()
 
     async def _run_sync(self, func, *args):
         """Run a synchronous function in a thread executor."""
@@ -85,8 +89,12 @@ class Cache:
     def _save_meta_sync(self):
         self._ensure_dir()
         meta_file = self._meta_path()
-        with open(meta_file, 'w') as f:
-            json.dump(self._meta, f)
+        tmp_file = f'{meta_file}.tmp'
+        # Snapshot + atomic replace: a partially written index would make every
+        # later get() miss and silently disable the cache.
+        with open(tmp_file, 'w') as f:
+            json.dump(dict(self._meta), f)
+        os.replace(tmp_file, meta_file)
 
     async def _save_meta(self):
         await self._run_sync(self._save_meta_sync)
@@ -123,28 +131,34 @@ class Cache:
         """Store a value in cache with optional TTL override."""
         self._ensure_dir()
         ttl = ttl if ttl is not None else self.default_ttl
-        meta = await self._load_meta()
         path = self._entry_path(key)
         await self._run_sync(_write_file, path, json.dumps(value, ensure_ascii=False))
-        meta[key] = {
-            'path': path,
-            'expires_at': time.time() + ttl,
-            'created_at': time.time(),
-        }
-        await self._save_meta()
+        async with self._write_lock:
+            meta = await self._load_meta()
+            meta[key] = {
+                'path': path,
+                'expires_at': time.time() + ttl,
+                'created_at': time.time(),
+            }
+            await self._save_meta()
 
     async def delete(self, key):
         """Remove a key from cache."""
-        meta = await self._load_meta()
-        entry = meta.pop(key, None)
-        if entry:
-            path = entry.get('path')
-            if path:
-                await self._run_sync(_remove_file, path)
-            await self._save_meta()
+        async with self._write_lock:
+            meta = await self._load_meta()
+            entry = meta.pop(key, None)
+            if entry:
+                path = entry.get('path')
+                if path:
+                    await self._run_sync(_remove_file, path)
+                await self._save_meta()
 
     async def clear(self):
         """Remove all cache entries."""
+        async with self._write_lock:
+            await self._clear_locked()
+
+    async def _clear_locked(self):
         meta = await self._load_meta()
         for key, entry in list(meta.items()):
             path = entry.get('path')

@@ -1,6 +1,26 @@
 """Output generation functions — standalone with explicit parameters."""
 import json
-from config import GROUP_PRIORITY
+import os
+import re
+
+from config import GROUP_PRIORITY, GROUP_FALLBACK_PRIORITY, fold_text
+
+
+def _slug(value):
+    """ASCII slug for a channel/group id."""
+    slug = fold_text(value).replace(' ', '-')
+    slug = re.sub(r'-{2,}', '-', slug).strip('-')
+    return slug or 'x'
+
+
+def _stream_type(url):
+    """Best-effort stream type from the URL extension."""
+    path = url.split('?')[0].lower()
+    if path.endswith('.mpd'):
+        return 'dash'
+    if path.endswith('.ts'):
+        return 'ts'
+    return 'hls'
 
 
 def generate_channels_json(final_playlist, output_channels, logger=None):
@@ -11,48 +31,37 @@ def generate_channels_json(final_playlist, output_channels, logger=None):
         output_channels: Path to write channels.json.
         logger: Optional logger instance for info messages.
     """
-    # Build groups from final_playlist
-    # Merge case-insensitive duplicate group names (safety net for "Vtv" ≠ "VTV")
-    groups_dict = {}
-    _group_normalized = {}  # lowercase name -> canonical display name
-    _group_candidates = {}  # lowercase name -> [all case-variants seen]
+    # Channels now carry canonical group names (see M3UBuilder.smart_grouping).
+    # Keep a case-insensitive safety net, but never let a merge drop a group's
+    # channels — the previous implementation popped one dict entry into another
+    # and silently lost the list it landed on.
+    by_key = {}
     for ch in final_playlist:
-        group_name = ch.get('group', 'Khác')
-        group_lower = group_name.lower()
-        if group_lower in _group_normalized:
-            canonical = _group_normalized[group_lower]
-            groups_dict[canonical].append(ch)
-            # Track candidates for canonical name resolution
-            if group_name not in _group_candidates[group_lower]:
-                _group_candidates[group_lower].append(group_name)
-        else:
-            _group_normalized[group_lower] = group_name
-            _group_candidates[group_lower] = [group_name]
-            groups_dict[group_name] = [ch]
+        name = (ch.get('group') or 'Khác').strip() or 'Khác'
+        key = name.upper()
+        if key not in by_key:
+            by_key[key] = [name, []]
+        by_key[key][1].append(ch)
 
-    # Resolve canonical display names: prefer GROUP_PRIORITY match or uppercase
-    for lower_key, candidates in _group_candidates.items():
-        if len(candidates) > 1:
-            # Pick best: exact priority match > uppercase > first-encountered
-            best = candidates[0]
-            for c in candidates:
-                if c in GROUP_PRIORITY:
-                    best = c
-                    break
-                if c == c.upper():
-                    best = c
-            if best != _group_normalized[lower_key]:
-                # Merge into the better-named group
-                old_canonical = _group_normalized[lower_key]
-                groups_dict[best] = groups_dict.pop(old_canonical)
-                _group_normalized[lower_key] = best
+    def group_sort(item):
+        display_name = item[0]
+        return (GROUP_PRIORITY.get(display_name.upper(), GROUP_FALLBACK_PRIORITY), display_name)
+
+    ordered_groups = sorted(by_key.values(), key=group_sort)
 
     groups = []
-    for idx, (group_name, channels) in enumerate(groups_dict.items()):
-        group_id = group_name.lower().replace(' ', '-').replace('/', '-')
+    for idx, (group_name, channels) in enumerate(ordered_groups):
+        group_id = _slug(group_name)
         json_channels = []
-        for ch_idx, ch in enumerate(channels):
-            ch_id = ch.get('name', f'ch-{ch_idx}').lower().replace(' ', '-')
+        used_channel_ids = set()
+        for ch in channels:
+            ch_id = _slug(ch.get('name', '') or f'ch-{len(json_channels)}')
+            if ch_id in used_channel_ids:
+                suffix = 2
+                while f'{ch_id}-{suffix}' in used_channel_ids:
+                    suffix += 1
+                ch_id = f'{ch_id}-{suffix}'
+            used_channel_ids.add(ch_id)
             # Build stream_links: primary + fallbacks
             stream_links = []
             primary_url = ch.get('url', '')
@@ -61,7 +70,7 @@ def generate_channels_json(final_playlist, output_channels, logger=None):
                     'id': f'{ch_id}-s1',
                     'name': 'Server 1',
                     'url': primary_url,
-                    'type': 'hls' if primary_url.endswith('.m3u8') else 'hls',
+                    'type': _stream_type(primary_url),
                     'default': True,
                     'enableP2P': False,
                     'subtitles': None,
@@ -74,7 +83,7 @@ def generate_channels_json(final_playlist, output_channels, logger=None):
                     'id': f'{ch_id}-s{fb_idx + 2}',
                     'name': f'Server {fb_idx + 2}',
                     'url': fb_url,
-                    'type': 'hls' if fb_url.endswith('.m3u8') else 'hls',
+                    'type': _stream_type(fb_url),
                     'default': False,
                     'enableP2P': False,
                     'subtitles': None,
@@ -196,7 +205,9 @@ def write_m3u_playlist(final_playlist, output_file, epg_base_url, output_epg):
         output_epg: EPG filename appended to epg_base_url in the header.
     """
     with open(output_file, 'w', encoding='utf-8') as f:
-        f.write(f'#EXTM3U url-tvg="{epg_base_url}/{output_epg}" x-tvg-url="{epg_base_url}/{output_epg}"\n')
+        # The header advertises the published EPG *name*, never a local path
+        epg_url = f'{epg_base_url.rstrip("/")}/{os.path.basename(output_epg)}'
+        f.write(f'#EXTM3U url-tvg="{epg_url}" x-tvg-url="{epg_url}"\n')
         for ch in final_playlist:
             line = (
                 f'#EXTINF:-1 tvg-id="{ch["final_id"]}" '

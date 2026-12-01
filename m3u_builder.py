@@ -16,9 +16,12 @@ import unicodedata
 from aiohttp_socks import ProxyConnector
 from cache import Cache
 from config import DEFAULT_CONFIG, load_config, GROUP_PRIORITY, SPAM_KEYWORDS
-from config import RE_SPLIT_NAME, RE_CLEAN_TAGS, RE_FIX_BRANDS, RE_SPECIAL_CHARS
-from config import RE_INTL, RE_VTV_PRIME, RE_VTV_NUM, RE_HTV_NUM, RE_VTC_NUM
-from config import RE_VTVCAB, RE_ON, RE_LOCAL, RE_SPORTS, RE_MOVIES
+from config import GROUP_KEYWORDS, GROUP_JUNK, COUNTRY_TOKENS, VN_BRAND_QUALIFIERS, fold_text
+from config import RE_SPECIAL_CHARS
+from config import RE_QUALITY_TOKENS, RE_MARKER_TOKENS, RE_PAREN_TAG
+from config import RE_COUNTRY_PREFIX, RE_SEGMENT_SPLIT, RE_SEGMENT_JUNK
+from config import RE_BRAND_NUM, RE_KPLUS, RE_KPLUS_NUM, RE_DUP_TOKEN, RE_HAS_LETTER
+from config import RE_INTL
 from config import RE_TVG_ID, RE_TVG_LOGO, RE_GROUP_TITLE, RE_TVG_URL, RE_NAT_KEY
 from epg import parse_xmltv_datetime, programme_in_window, dedup_programmes
 from output import generate_channels_json, write_m3u_playlist, write_stats_json
@@ -26,6 +29,13 @@ from output import generate_channels_json, write_m3u_playlist, write_stats_json
 # Logging configuration
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+# Connection errors that a proxy retry cannot fix (DNS failure). Empty tuple on
+# aiohttp builds without ClientConnectorDNSError, in which case the generic
+# ClientConnectorError branch below handles it.
+_FATAL_CONNECTOR_ERRORS = tuple(
+    cls for cls in (getattr(aiohttp, 'ClientConnectorDNSError', None),) if cls is not None
+)
 
 
 # ---------------------------------------------------------------------------
@@ -42,6 +52,7 @@ class M3UBuilder:
         self.output_file = g['output_file']
         self.output_epg = g['output_epg']
         self.output_channels = g.get('output_channels', 'channels.json')
+        self.output_stats = g.get('output_stats', 'docs/stats.json')
         self.timeout = g['timeout']
         self.stream_timeout = g['stream_timeout']
         self.max_workers = g['max_workers']
@@ -71,15 +82,25 @@ class M3UBuilder:
         self._session = None
 
     async def _get_session(self):
-        """Get or create the aiohttp session."""
+        """Get or create the aiohttp session.
+
+        Limits are scaled off max_workers: the old fixed limit_per_host=10
+        serialized thousands of links that all live on the same CDN host, which
+        was the dominant cost of the link-check phase.
+        """
         if self._session is None or self._session.closed:
             connector = aiohttp.TCPConnector(
-                limit=self.max_workers,
-                limit_per_host=10,
+                limit=max(64, self.max_workers * 2),
+                limit_per_host=max(16, self.max_workers // 4),
+                ttl_dns_cache=300,
+                keepalive_timeout=30,
                 force_close=False,
                 enable_cleanup_closed=True,
             )
-            timeout = aiohttp.ClientTimeout(total=self.timeout)
+            timeout = aiohttp.ClientTimeout(
+                total=self.timeout,
+                sock_connect=min(5, self.timeout),
+            )
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=timeout,
@@ -110,76 +131,181 @@ class M3UBuilder:
         return self._proxy_session
 
     async def close(self):
-        """Close both HTTP sessions."""
-        if self._proxy_session and not self._proxy_session.closed:
-            await self._proxy_session.close()
-        if self._session and not self._session.closed:
-            await self._session.close()
+        """Close both HTTP sessions.
+
+        Best effort: aiohttp can raise AttributeError while aborting SSL
+        transports that the loop already tore down, which used to make the
+        whole run exit non-zero *after* a successful build.
+        """
+        for attr in ('_proxy_session', '_session'):
+            session = getattr(self, attr, None)
+            if session is None:
+                continue
+            connector = getattr(session, 'connector', None)
+            try:
+                if not session.closed:
+                    await session.close()
+            except Exception:
+                pass
+            try:
+                if connector is not None and not getattr(connector, 'closed', True):
+                    await connector.close()
+            except Exception:
+                pass
+            setattr(self, attr, None)
 
     # -----------------------------------------------------------------------
     # PRESERVED METHODS (unchanged logic)
     # -----------------------------------------------------------------------
 
     def normalize_channel_name(self, name: str) -> str:
+        """Reduce a raw EXTINF title to a stable, comparable channel name.
+
+        Cleaning only removes noise (resolution, source markers, country
+        prefixes, duplicated brand tokens). Brand tokens are never stripped:
+        'VTC 3' must become 'VTC3', not '3'. A name with no letters at all
+        (pure ids, mojibake residue) normalizes to '' and is dropped upstream.
+        """
         # Normalize Unicode (NFC) so decomposed characters like Ô+̣→Ộ merge correctly
-        name = unicodedata.normalize('NFC', name)
-        name = name.replace('VIET NAM', 'VIETNAM')
-        name = RE_SPLIT_NAME.split(name)[0]
-        name = re.sub(r'(?i)(fhd|hd|sd|1080p|720p|4k|hevc|h264)', ' ', name)
-        name = RE_CLEAN_TAGS.sub(' ', name)
-        name = RE_FIX_BRANDS.sub(r'\1\2', name)
-        name = RE_SPECIAL_CHARS.sub('', name)
+        name = unicodedata.normalize('NFC', name or '')
+        name = name.replace('\u00a0', ' ').replace('VIET NAM', 'VIETNAM')
+        name = self._pick_name_segment(name)
+        name = RE_COUNTRY_PREFIX.sub('', name)
+        name = RE_PAREN_TAG.sub(self._paren_tag_repl, name)
+        name = re.sub(r'\s+[\-\u2013\u2014]\s+', ' ', name)   # 'VTV1 - HD'
+        name = RE_QUALITY_TOKENS.sub(' ', name)
+        name = RE_MARKER_TOKENS.sub(' ', name)
+        name = RE_KPLUS.sub('K+ ', name)
+        name = RE_KPLUS_NUM.sub(lambda m: f'K+{int(m.group(1))}', name)
+        name = RE_BRAND_NUM.sub(lambda m: f'{m.group(1)}{int(m.group(2))}', name)
         # Strip source-identifier suffixes so channels from different providers merge
-        name = re.sub(r'(?i)\s+vtvgo$', '', name)
-        name = re.sub(r'(?i)\s+tv360$', '', name)
-        name = re.sub(r'(?i)\s+đài ptth thành phố hồ chí minh$', '', name)
-        name = re.sub(r'(?i)\s+channel$', '', name)
-        name = re.sub(r'(?i)\s+orig$', '', name)
-        cleaned = ' '.join(name.split()).strip().upper()
-        if cleaned.startswith("VV"):
-            cleaned = "VTV" + cleaned[2:]
+        for suffix in ('vtvgo', 'tv360', 'orig', 'channel'):
+            name = re.sub(rf'(?i)\s+{suffix}$', '', name)
+        name = RE_SPECIAL_CHARS.sub('', name)
+        name = ' '.join(name.split())
+        # Collapse a duplicated brand token: 'VTV1 VTV1' -> 'VTV1'
+        previous = None
+        while previous != name:
+            previous = name
+            name = RE_DUP_TOKEN.sub(r'\1', name)
+        cleaned = name.strip(' -_.').upper()
+        if cleaned.startswith('VVTV'):
+            cleaned = 'VTV' + cleaned[4:]
+        if not RE_HAS_LETTER.search(cleaned):
+            return ''
         return cleaned
 
+    def _pick_name_segment(self, raw: str) -> str:
+        """Choose the real channel name out of 'UK| BT BOX OFFICE HD' style titles.
+
+        Some sources prefix a flag/country segment; keeping the first segment
+        used to turn 150+ foreign channels into a channel literally named 'UK'.
+        """
+        best, best_score = '', -1
+        for segment in RE_SEGMENT_SPLIT.split(raw):
+            candidate = segment.strip()
+            if not candidate:
+                continue
+            scored = RE_QUALITY_TOKENS.sub(' ', candidate).strip()
+            if not RE_HAS_LETTER.search(scored):
+                continue
+            folded = scored.lower()
+            if RE_SEGMENT_JUNK.match(scored) and not any(b in folded for b in ('vtv', 'htv', 'k+')):
+                continue
+            score = len(scored)
+            if score > best_score:
+                best, best_score = candidate, score
+        return best or raw.strip()
+
+    def _paren_tag_repl(self, match) -> str:
+        """Drop '(1080p)'/'(backup)', keep '(Bangladesh)' as part of the name."""
+        inner = match.group(1).strip()
+        if not inner:
+            return ' '
+        if RE_QUALITY_TOKENS.search(' ' + inner + ' ') or RE_MARKER_TOKENS.search(inner):
+            return ' '
+        return ' ' + inner + ' '
+
     def smart_grouping(self, raw_group: str, clean_name: str, flags: dict = None) -> str:
-        g_lower = raw_group.lower() if raw_group else ""
-        n_lower = clean_name.lower()
+        """Map a channel onto one of the canonical groups in GROUP_PRIORITY."""
+        flat = fold_text(clean_name)
+        group_flat = fold_text(raw_group)
+
         # Vietnam Today goes to VTV group (cuối danh sách)
-        if re.search(r'\bviet\s*nam\s*today\b', n_lower):
+        if re.search(r'\bviet\s*nam\s*today\b', flat):
             if flags is not None:
                 flags['_vietnam_today'] = True
             return 'VTV'
-        if RE_INTL.search(n_lower):
-            return 'Quốc Tế'
-        if RE_VTV_PRIME.search(n_lower) and RE_VTV_NUM.search(n_lower):
-            return 'VTVPRIME'
-        if RE_VTVCAB.search(n_lower) or RE_ON.search(n_lower):
+
+        # --- Vietnamese brands (by channel name) ---
+        # Brands are matched at the START of the name: "HTV1 HOUSTON TELEVISION"
+        # and "VTV VALLE DE ACONCAGUA" are foreign channels, not HTV/VTV.
+        if re.search(r'\bvtvcab\d*\b|\bcab\b', flat) or re.match(
+                r'on\s+(vtv|htv|vtc|sports?|golf|movie|phim|the thao|tin tuc|kids|music|discovery|bong da)',
+                flat):
             return 'VTVCAB / ON'
-        if RE_VTV_NUM.search(n_lower):
-            return 'VTV'
-        if RE_HTV_NUM.search(n_lower):
-            return 'HTV'
-        if RE_VTC_NUM.search(n_lower):
-            return 'VTC'
-        if 'k+' in n_lower:
-            return 'K+'
-        if RE_LOCAL.search(g_lower) or RE_LOCAL.search(n_lower):
+        if 'prime' in flat and re.match(r'^vtv\s*\d*', flat):
+            return 'VTVPRIME'
+        brand = re.match(r'^(vtv|htv|vtc|sctv|k\+)\s*\d*', flat)
+        if brand:
+            # ... but only when the name is essentially just the brand:
+            # "VTV5 TÂY NGUYÊN" is VTV, "VTV VALLE DE ACONCAGUA" is not.
+            remainder = flat[brand.end():].split()
+            if len(remainder) <= 1 or ' '.join(remainder) in VN_BRAND_QUALIFIERS:
+                return {'vtv': 'VTV', 'htv': 'HTV', 'vtc': 'VTC',
+                        'sctv': 'SCTV', 'k+': 'K+'}[brand.group(1)]
+
+        # --- Topic groups (by channel name) ---
+        topic = self._topic_group(clean_name)
+        if topic:
+            return topic
+
+        if RE_INTL.search(flat):
+            return 'Quốc Tế'
+        if re.search(r'\b(dia phuong|tinh|local|province)\b', flat) \
+                or re.search(r'\b(dia phuong|tinh|local|province)\b', group_flat):
             return 'Địa Phương'
-        if RE_SPORTS.search(g_lower) or RE_SPORTS.search(n_lower):
-            return 'Thể Thao'
-        if RE_MOVIES.search(g_lower) or RE_MOVIES.search(n_lower):
-            return 'Phim Truyện'
-        # Fallback: use raw_group, but don't pollute known brand groups
-        # with channels that don't match by name (e.g. SPOTV2 in a "VTV"
-        # group-title should NOT end up in VTV group).
-        if raw_group and raw_group.strip():
-            grp = raw_group.strip()
-            # Check if raw_group is essentially a known brand group
-            grp_clean = re.sub(r'[^a-z0-9]', '', grp.lower())
-            if grp_clean in ('vtv', 'htv', 'vtc', 'vtvcab', 'k'):
-                return 'Khác'
-            if grp.lower() not in ['khác', 'other', 'undefined']:
-                # Normalize group name: capitalize first letter of each word
-                return grp.title()
+
+        # --- Fallback: canonicalize the source group-title ---
+        return self._group_from_raw(raw_group)
+
+    def _topic_group(self, text: str):
+        """Return the canonical topic group matching this text, or None."""
+        flat = fold_text(text)
+        if not flat:
+            return None
+        padded = f' {flat} '
+        for canonical, keywords in GROUP_KEYWORDS.items():
+            for keyword in keywords:
+                if f' {keyword} ' in padded:
+                    return canonical
+        return None
+
+    def _group_from_raw(self, raw_group: str) -> str:
+        """Canonicalize an arbitrary source group-title; unknown -> 'Khác'."""
+        folded = fold_text(raw_group)
+        if not folded:
+            return 'Khác'
+        # Quality/state noise is not a category: 'India [Sd]' -> 'India'
+        folded = RE_QUALITY_TOKENS.sub(' ', folded)
+        folded = re.sub(r'\b(sd|hd|fhd|4k|uhd|channels?|tv|tv)\b', ' ', folded)
+        folded = ' '.join(folded.split())
+        if not folded or folded in GROUP_JUNK:
+            return 'Khác'
+        if re.search(r'\b(dia phuong|tinh|local|province|regional)\b', folded):
+            return 'Địa Phương'
+        topic = self._topic_group(raw_group)
+        if topic:
+            return topic
+        if re.search(r'\b(quoc te|international|world|global|foreign)\b', folded):
+            return 'Quốc Tế'
+        tokens = folded.split()
+        if folded in COUNTRY_TOKENS:
+            return 'Quốc Tế'
+        if tokens and all(t in COUNTRY_TOKENS for t in tokens):
+            return 'Quốc Tế'
+        if len(tokens) <= 3 and any(t in COUNTRY_TOKENS for t in tokens):
+            return 'Quốc Tế'
         return 'Khác'
 
     def get_sort_key(self, channel):
@@ -542,8 +668,12 @@ class M3UBuilder:
                     return None, False
 
                 return data, False  # Success
-        except (asyncio.TimeoutError, aiohttp.ClientConnectorError):
-            return None, True  # Network error, could be geo-block
+        except asyncio.TimeoutError:
+            return None, True  # Slow/timed out — proxy may still reach it
+        except _FATAL_CONNECTOR_ERRORS:
+            return None, False  # DNS / connection refused: a proxy cannot fix it
+        except aiohttp.ClientConnectorError:
+            return None, False
         except Exception:
             return None, True  # Any other error, could be geo-block
 
@@ -551,7 +681,8 @@ class M3UBuilder:
         """Stream link check: try direct first, retry via proxy on geo-block.
 
         - 404/521 → immediately dropped (no retry)
-        - Connection failures / 403 / bad content → retry via proxy once
+        - 403 / bad content / timeout → retry via proxy once
+        - DNS or connection refused → dropped, no proxy retry
         - Success → kept
         """
         async with semaphore:
@@ -559,15 +690,11 @@ class M3UBuilder:
 
             # 1) Try direct (fast path)
             result, retryable = await self._try_link_once(data, clean_url, headers, use_proxy=False)
-            if result is not None:
-                return result
-
-            # 2) Retry via proxy if failure could be geo-blocking
-            if retryable and self.proxy_enabled and self.proxy_socks5:
+            if result is None and retryable and self.proxy_enabled and self.proxy_socks5:
+                # 2) Retry via proxy if failure could be geo-blocking
                 result, _ = await self._try_link_once(data, clean_url, headers, use_proxy=True)
-                return result
 
-            return None
+            return result
 
     async def _try_fetch_epg_once(self, epg_url, semaphore, use_proxy=False):
         """Try fetching and parsing a single EPG source. Returns parsed root or None."""
@@ -701,8 +828,8 @@ class M3UBuilder:
         """Fetch all EPG sources asynchronously and build ID maps."""
         if not self.epg_urls:
             return
-        logger.info("Đang tải và xử lý EPG đồng thời...")
-        semaphore = asyncio.Semaphore(8)
+        logger.info("Đang tải và xử lý EPG đồng thời... (%d nguồn)", len(self.epg_urls))
+        semaphore = asyncio.Semaphore(16)
         tasks = [self._fetch_single_epg(url, semaphore) for url in list(self.epg_urls)]
         results = await asyncio.gather(*tasks)
         for res in results:
@@ -711,6 +838,21 @@ class M3UBuilder:
                 self.epg_xml_roots.append(root)
                 self.epg_id_map.update(local_ids)
                 self.xml_name_mapping.update(local_mapping)
+
+    async def _check_all_links(self):
+        """Lenient stream link check.
+
+        Only filters out unreachable links. Accepts any HTTP response
+        (403/521 etc.) to avoid geo-blocking false positives.
+        """
+        if not self.unique_links:
+            return []
+        link_sem = asyncio.Semaphore(self.max_workers)
+        check_tasks = [self.check_single_link(d, link_sem) for d in self.unique_links.values()]
+        results = await asyncio.gather(*check_tasks)
+        working = [r for r in results if r is not None]
+        logger.info("Link check: %d/%d links sống", len(working), len(self.unique_links))
+        return working
 
     # -----------------------------------------------------------------------
     # MAIN RUN LOOP
@@ -746,18 +888,15 @@ class M3UBuilder:
                 status_suffix = " [DIE]" if not self.source_status.get(url, True) else ""
                 f.write(f"{url}{status_suffix}\n")
 
-        # Phase 2: Lenient stream link check
-        # Only filters out unreachable links (timeout/DNS/connection refused).
-        # Accepts any HTTP response (403/521 etc.) to avoid geo-blocking false positives.
-        working_links = []
-        logger.info("Đang kiểm tra sơ bộ stream links (lỏng)...")
-        link_sem = asyncio.Semaphore(self.max_workers)
-        check_tasks = [self.check_single_link(d, link_sem) for d in self.unique_links.values()]
-        results = await asyncio.gather(*check_tasks)
-        working_links = [r for r in results if r is not None]
-
-        # Phase 3: Fetch EPG and build ID maps
-        await self.fetch_epg_and_map_ids()
+        # Phase 2 + 3 run concurrently: the link check never touches the EPG
+        # state and the EPG fetch never touches the stream list, so there is no
+        # reason to pay for them one after the other (EPG used to add minutes
+        # of wall clock on top of an already long run).
+        logger.info("Đang kiểm tra sơ bộ stream links (lỏng) song song với tải EPG...")
+        working_links, _ = await asyncio.gather(
+            self._check_all_links(),
+            self.fetch_epg_and_map_ids(),
+        )
 
         # Phase 4: Group channels and build final playlist
         logger.info("Đang đồng bộ Metadata để gộp nhóm Multi-source...")
@@ -843,7 +982,7 @@ class M3UBuilder:
         # Phase 7: Generate channels.json + stats.json
         if self.final_playlist:
             generate_channels_json(self.final_playlist, self.output_channels, logger)
-            write_stats_json(self.final_playlist, 'docs/stats.json', logger)
+            write_stats_json(self.final_playlist, self.output_stats, logger)
 
         logger.info("Hoàn tất! Đã xử lý playlist thành công.")
         await self.close()

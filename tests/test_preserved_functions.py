@@ -39,13 +39,14 @@ class TestNormalizeChannelName:
         assert builder.normalize_channel_name("HTV 7") == "HTV7"
 
     def test_fix_brands_vtc(self, builder):
-        # Note: RE_CLEAN_TAGS strips 'vtc' before RE_FIX_BRANDS runs
+        # Brand tokens are no longer stripped as "tags": 'VTC 3' -> 'VTC3'.
+        # (It used to become '3', which merged every VTC channel into one.)
         result = builder.normalize_channel_name("VTC 3")
-        assert result == "3"
+        assert result == "VTC3"
 
     def test_vv_to_vtv(self, builder):
-        # VV prefix removal: VVTV1 → VTV + TV1 = VTVTV1 (existing behavior)
-        assert builder.normalize_channel_name("VVTV1") == "VTVTV1"
+        # 'VVTV1' is a typo'd VTV1, not VTV + TV1.
+        assert builder.normalize_channel_name("VVTV1") == "VTV1"
 
     def test_trim_whitespace(self, builder):
         assert builder.normalize_channel_name("  VTV1  ") == "VTV1"

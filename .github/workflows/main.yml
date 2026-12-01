@@ -22,27 +22,32 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Fail fast instead of burning 6h of runner time if the network hangs
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      # Cài uv (kèm cache dependency) thay cho `pip install uv` mỗi lần chạy
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
         with:
-          python-version: '3.10'
-
-      - name: Install uv
-        run: pip install uv
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+          python-version: '3.12'
 
       - name: Install dependencies
         run: uv pip install --system -e ".[dev]"
 
-      - name: Run tests
-        run: pytest
-
-      - name: Run merge, EPG trim, and JSON export
-        run: python main.py
+      # Test + chạy gộp trong một step để bớt 1 lần khởi tạo runner shell
+      - name: Run tests and build playlist
+        env:
+          # Proxy SOCKS5 (không commit credential vào repo)
+          SOCKS5_URL: ${{ secrets.SOCKS5_URL }}
+        run: |
+          pytest -q
+          python main.py
 
       - name: Commit sources.txt to repo
         run: |
@@ -52,16 +57,14 @@ jobs:
           git diff --staged --quiet || git commit -m "🤖 Auto-update source status & stats [skip ci]"
           git push
 
+      # Cập nhật asset tại chỗ (--clobber) thay vì xoá + tạo lại release:
+      # nhanh hơn và không có khoảng thời gian URL /releases/latest/download 404
       - name: Upload large files to Release
-        run: |
-          RELEASE_TAG="latest"
-          # Xoá release cũ (nếu có) — --cleanup-tag xoá luôn tag
-          gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
-          # Tạo release mới với assets là các file lớn
-          gh release create "$RELEASE_TAG" \
-            playlist.m3u epg.xml.gz channels.json \
-            --title "🤖 IPTV Auto-Update" \
-            --notes "Tự động cập nhật: $(date -u '+%Y-%m-%d %H:%M UTC')" \
-            --draft=false
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: latest
+        run: |
+          NOTES="Tự động cập nhật: $(date -u '+%Y-%m-%d %H:%M UTC')"
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 \
+            || gh release create "$RELEASE_TAG" --title "🤖 IPTV Auto-Update" --notes "$NOTES" --latest
+          gh release upload "$RELEASE_TAG" playlist.m3u epg.xml.gz channels.json --clobber

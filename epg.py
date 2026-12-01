@@ -40,6 +40,21 @@ def parse_xmltv_datetime(dt_str):
         return None
 
 
+def to_utc(dt):
+    """Coerce a datetime to an aware UTC datetime.
+
+    XMLTV dates normally carry a ``±HHMM`` offset, but plenty of EPG feeds
+    omit it (or use a date-only value). Comparing an offset-naive datetime
+    with an aware one raises ``TypeError``, so naive values are assumed to be
+    UTC instead of letting the whole EPG export blow up.
+    """
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def programme_in_window(prog, window_start, window_end):
     """Check if a programme's start time falls within the given window.
 
@@ -53,8 +68,15 @@ def programme_in_window(prog, window_start, window_end):
     if dt is None:
         # Can't parse date — keep programme (safe default)
         return True
-    # Make both sides naive for comparison if needed
-    return window_start <= dt <= window_end
+    # Normalize both sides to aware UTC so naive/aware mixes never raise.
+    start = to_utc(dt)
+    lo = to_utc(window_start)
+    hi = to_utc(window_end)
+    if lo is not None and start < lo:
+        return False
+    if hi is not None and start > hi:
+        return False
+    return True
 
 
 def dedup_programmes(programme_elements):

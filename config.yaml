@@ -3,10 +3,14 @@ general:
   source_file: sources.txt
   output_file: playlist.m3u
   output_epg: epg.xml.gz
+  output_channels: channels.json
+  output_stats: docs/stats.json
   epg_base_url: https://github.com/hoangxg4/mix-iptv/releases/latest/download
   timeout: 10
   stream_timeout: 3
-  max_workers: 64
+  # 192 workers: the link-check phase is ~98% of the run and the old
+  # limit_per_host=10 serialized thousands of links on the same CDN host.
+  max_workers: 192
   epg_trim_days: 7
   spam_keywords: []
 
@@ -15,8 +19,8 @@ cache:
   dir: .cache
   epg_ttl: 3600
   source_ttl: 300
-  link_ttl: 600
 
 proxy:
   enabled: true
-  socks5: socks5://proxy:999999@tele1gbps.90s.one:9999
+  # Set via the SOCKS5_URL repository secret — never commit credentials.
+  socks5: ${SOCKS5_URL}
