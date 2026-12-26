@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """IPTV Playlist Generator - Async version with config and caching."""
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -33,6 +34,7 @@ except ImportError:
 
 # Logging configuration
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.getLogger('asyncio').setLevel(logging.CRITICAL)
 logger = logging.getLogger(__name__)
 
 # HTTP statuses that mean the stream/EPG is dead — a proxy cannot rescue them.
@@ -78,12 +80,14 @@ class M3UBuilder:
         self.proxy_socks5 = p.get('socks5', '')
         self._proxy_session = None
         self._epg_fatal = set()
+        self._epg_parse_sem = None
 
         self.epg_urls = set()
         self.unique_links = {}
         self.epg_id_map = {}
         self.xml_name_mapping = {}
         self.epg_xml_roots = []
+        self.epg_entries = []
         self.final_used_ids = set()
         self.source_status = {}
         self.final_playlist = []
@@ -729,8 +733,8 @@ class M3UBuilder:
 
             return result
 
-    async def _try_fetch_epg_once(self, epg_url, semaphore, use_proxy=False):
-        """Try fetching and parsing a single EPG source. Returns parsed root or None."""
+    async def _try_fetch_epg_once(self, epg_url, semaphore, window_start, window_end, use_proxy=False):
+        """Try fetching and parsing a single EPG source. Returns compact entries or None."""
         async with semaphore:
             try:
                 if use_proxy:
@@ -754,10 +758,11 @@ class M3UBuilder:
                         cache_key = self.cache.make_content_hash_key(epg_url)
                         cached = await self.cache.get(cache_key)
                         if cached:
-                            xml_str = cached.get('body')
-                            xml_data = await asyncio.to_thread(xml_str.encode, 'utf-8')
+                            xml_data = await asyncio.to_thread(self._cached_epg_bytes, cached)
+                            if not xml_data:
+                                return None
                             await asyncio.to_thread(self.save_epg_raw, epg_url, xml_data)
-                            return await asyncio.to_thread(self._parse_epg, xml_data, epg_url)
+                            return await self._parse_epg_async(xml_data, epg_url, window_start, window_end)
                         return None
 
                     if res.status in (404, 410, 502, 521):
@@ -789,23 +794,23 @@ class M3UBuilder:
                     # Cache the raw XML data
                     if self.cache_enabled and xml_data:
                         cache_key = self.cache.make_content_hash_key(epg_url)
-                        body = await asyncio.to_thread(xml_data.decode, 'utf-8', 'replace')
-                        await self.cache.set(cache_key, {'body': body},
+                        body = await asyncio.to_thread(self._epg_cache_body, xml_data)
+                        await self.cache.set(cache_key, body,
                                              ttl=self.config['cache'].get('epg_ttl', 3600))
 
-                    return await asyncio.to_thread(self._parse_epg, xml_data, epg_url)
+                    return await self._parse_epg_async(xml_data, epg_url, window_start, window_end)
 
             except Exception:
                 return None
 
-    async def _fetch_single_epg(self, epg_url, semaphore):
+    async def _fetch_single_epg(self, epg_url, semaphore, window_start, window_end):
         """Fetch EPG: try direct first, retry via proxy on geo-block.
 
         403/connection errors are retried via proxy once (common for
         region-restricted EPG sources like vnepg.site).
         """
         # 1) Try direct (fast path)
-        result = await self._try_fetch_epg_once(epg_url, semaphore, use_proxy=False)
+        result = await self._try_fetch_epg_once(epg_url, semaphore, window_start, window_end, use_proxy=False)
         if result is not None:
             return result
         if epg_url in self._epg_fatal:
@@ -813,7 +818,7 @@ class M3UBuilder:
 
         # 2) Retry via proxy if configured
         if self.proxy_enabled and self.proxy_socks5:
-            result = await self._try_fetch_epg_once(epg_url, semaphore, use_proxy=True)
+            result = await self._try_fetch_epg_once(epg_url, semaphore, window_start, window_end, use_proxy=True)
             return result
 
         return None
@@ -844,7 +849,7 @@ class M3UBuilder:
                                 data = xf.read()
                     except OSError:
                         continue
-                    parsed = self._parse_epg(data, line)
+                    parsed = self._parse_epg(data, line, self._epg_window()[0], self._epg_window()[1])
                     if parsed:
                         local.append(parsed)
                 else:
@@ -853,25 +858,58 @@ class M3UBuilder:
             logger.info("Đã nạp %d EPG nguồn local từ %s", len(local), self.epg_source_file)
         return local
 
-    def _parse_epg(self, xml_data, epg_url):
-        """Parse EPG XML bytes into (root, local_ids, local_mapping)."""
+    def _epg_window(self):
+        now = datetime.now(timezone.utc)
+        return now - timedelta(days=1), now + timedelta(days=self.epg_trim_days)
+
+    def _parse_epg(self, xml_data, epg_url, window_start=None, window_end=None):
+        """Extract compact XML strings without keeping full ElementTrees in RAM."""
         try:
             root = ET.fromstring(xml_data)
-            local_ids = {}
-            local_mapping = {}
-            for elem in root.findall('channel'):
-                ch_id = elem.get('id')
-                if not ch_id:
-                    continue
-                local_ids[ch_id.lower()] = ch_id
-                for dn in elem.findall('display-name'):
-                    if dn.text:
-                        norm_name = self.normalize_channel_name(dn.text)
-                        if norm_name not in local_mapping:
-                            local_mapping[norm_name] = ch_id
-            return root, local_ids, local_mapping
         except ET.ParseError:
             return None
+        local_ids = {}
+        local_mapping = {}
+        channels = []
+        for elem in root.findall('channel'):
+            ch_id = elem.get('id')
+            if not ch_id:
+                continue
+            local_ids[ch_id.lower()] = ch_id
+            for dn in elem.findall('display-name'):
+                if dn.text:
+                    norm_name = self.normalize_channel_name(dn.text)
+                    if norm_name not in local_mapping:
+                        local_mapping[norm_name] = ch_id
+            channels.append(ET.tostring(elem, encoding='unicode'))
+        programmes = []
+        if window_start is not None and window_end is not None:
+            for elem in root.findall('programme'):
+                if programme_in_window(elem, window_start, window_end):
+                    programmes.append(ET.tostring(elem, encoding='unicode'))
+        return channels, programmes, local_ids, local_mapping
+
+    @staticmethod
+    def _epg_cache_body(xml_data):
+        """Store large EPG XML compressed to keep cache writes memory-bounded."""
+        if len(xml_data) > 1_000_000:
+            return {'body_gz': base64.b64encode(gzip.compress(xml_data, 3)).decode('ascii')}
+        return {'body': xml_data.decode('utf-8', 'replace')}
+
+    @staticmethod
+    def _cached_epg_bytes(cached):
+        """Decode either compressed or legacy plain-text cached EPG body."""
+        if 'body_gz' in cached:
+            return gzip.decompress(base64.b64decode(cached['body_gz']))
+        body = cached.get('body')
+        return body.encode('utf-8') if body else b''
+
+    async def _parse_epg_async(self, xml_data, epg_url, window_start, window_end):
+        """Bound concurrent XML tree construction so peak RSS stays low."""
+        if self._epg_parse_sem is None:
+            self._epg_parse_sem = asyncio.Semaphore(1)
+        async with self._epg_parse_sem:
+            return await asyncio.to_thread(self._parse_epg, xml_data, epg_url, window_start, window_end)
 
     # -----------------------------------------------------------------------
     # EPG RAW SAVE
@@ -900,20 +938,22 @@ class M3UBuilder:
 
     async def fetch_epg_and_map_ids(self, local_roots=()):
         """Fetch all EPG sources asynchronously and build ID maps."""
-        for root, local_ids, local_mapping in local_roots:
-            self.epg_xml_roots.append(root)
+        window_start, window_end = self._epg_window()
+        for channels, programmes, local_ids, local_mapping in local_roots:
+            self.epg_entries.append((channels, programmes))
             self.epg_id_map.update(local_ids)
             self.xml_name_mapping.update(local_mapping)
         if not self.epg_urls:
             return
         logger.info("Đang tải và xử lý EPG đồng thời... (%d nguồn)", len(self.epg_urls))
-        semaphore = asyncio.Semaphore(16)
-        tasks = [self._fetch_single_epg(url, semaphore) for url in list(self.epg_urls)]
+        semaphore = asyncio.Semaphore(6)
+        tasks = [self._fetch_single_epg(url, semaphore, window_start, window_end)
+                 for url in list(self.epg_urls)]
         results = await asyncio.gather(*tasks)
         for res in results:
             if res:
-                root, local_ids, local_mapping = res
-                self.epg_xml_roots.append(root)
+                channels, programmes, local_ids, local_mapping = res
+                self.epg_entries.append((channels, programmes))
                 self.epg_id_map.update(local_ids)
                 self.xml_name_mapping.update(local_mapping)
 
@@ -1030,7 +1070,7 @@ class M3UBuilder:
             write_m3u_playlist(self.final_playlist, self.output_file, self.epg_base_url, self.output_epg)
 
             # Phase 6: Write trimmed EPG with programme dedup + size safety cap
-            if self.epg_xml_roots:
+            if self.epg_entries:
                 logger.info("Đang trích xuất cấu trúc EPG tinh gọn...")
                 now = datetime.now(timezone.utc)
                 window_start = now - timedelta(days=1)   # 1 day history
@@ -1053,8 +1093,9 @@ class M3UBuilder:
 
         # --- Channel entries: only include matched channels ---
         if self.final_used_ids:
-            for root_in in self.epg_xml_roots:
-                for elem in root_in.findall('channel'):
+            for channels, _ in self.epg_entries:
+                for ch_xml in channels:
+                    elem = ET.fromstring(ch_xml)
                     ch_id = elem.get('id')
                     if ch_id in self.final_used_ids and ch_id not in added_ch:
                         root_out.append(elem)
@@ -1062,10 +1103,10 @@ class M3UBuilder:
 
         # --- Programme entries: only for matched channels + date-window ---
         all_programmes = []
-        for root_in in self.epg_xml_roots:
-            for elem in root_in.findall('programme'):
-                ch = elem.get('channel')
-                if ch in added_ch and programme_in_window(elem, window_start, window_end):
+        for _, programmes in self.epg_entries:
+            for prog_xml in programmes:
+                elem = ET.fromstring(prog_xml)
+                if elem.get('channel') in added_ch and programme_in_window(elem, window_start, window_end):
                     all_programmes.append(elem)
 
         logger.info(
