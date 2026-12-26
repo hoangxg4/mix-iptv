@@ -126,14 +126,33 @@ class TestCanonicalGroups:
         assert builder.smart_grouping('', 'DISCOVERY CHANNEL') == 'Tài Liệu'
 
     def test_group_count_stays_small(self, builder):
-        """Whatever the sources ship, the playlist can only see canonical groups."""
+        """Canonical groups are reused; unmapped groups keep their original title."""
         noisy = ['待确认分组', '待标准化', 'Usa Pluto', 'Malayalam', 'Egypt [Fhd]',
                  '13. |Tr|🇹🇷 Yerel - Bölgesel', 'Entertainment;Kids', 'Kids;Music',
                  'Culture;Education;News', 'Bangladesh [Fhd]', 'Live Khichvip',
                  'Kubo Network', '🏞️| Quê Hương 360']
         produced = {builder.smart_grouping(g, 'SOME CHANNEL') for g in noisy}
-        assert {p.upper() for p in produced} <= set(GROUP_PRIORITY)
-        assert len(produced) <= 6
+        produced_upper = {p.upper() for p in produced}
+        assert '13. |TR|🇹🇷 YEREL - BÖLGESEL' in produced_upper
+        assert 'KUBO NETWORK' in produced_upper
+        assert '🏞️| QUÊ HƯƠNG 360' in produced_upper
+        assert 'THIẾU NHI' in produced_upper and 'QUỐC TẾ' in produced_upper
+        assert 'Khác' == builder.smart_grouping('undefined', 'SOME CHANNEL')
+        assert produced_upper <= set(GROUP_PRIORITY) | {
+            '13. |TR|🇹🇷 YEREL - BÖLGESEL', 'LIVE KHICHVIP', 'KUBO NETWORK',
+            '🏞️| QUÊ HƯƠNG 360',
+        }
+
+    @pytest.mark.parametrize('raw_group,expected', [
+        ('Kubo Network', 'KUBO NETWORK'),
+        ('13. |Tr|🇹🇷 Yerel - Bölgesel', '13. |TR|🇹🇷 YEREL - BÖLGESEL'),
+        ('  My Own Group [Sd]  ', 'MY OWN GROUP'),
+        ('', 'Khác'),
+        ('undefined', 'Khác'),
+        ('Khác', 'Khác'),
+    ])
+    def test_raw_group_preserved_when_not_canonical(self, builder, raw_group, expected):
+        assert builder.smart_grouping(raw_group, 'SOME CHANNEL') == expected
     def test_add_channel_drops_garbage_names(self, builder):
         builder.add_channel(
             '#EXTINF:-1 tvg-id="" group-title="",176889218067',

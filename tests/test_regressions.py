@@ -8,6 +8,8 @@
     which aborted the whole EPG export.
 """
 import copy
+import gzip
+import asyncio
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
@@ -190,3 +192,129 @@ def test_repo_config_has_no_committed_credentials():
     text = open('config.yaml', encoding='utf-8').read()
     assert 'socks5://' not in text
     assert '${SOCKS5_URL}' in text
+
+
+# ---------------------------------------------------------------------------
+# 502 / timeout fatal, external EPG sources, async DNS
+# ---------------------------------------------------------------------------
+
+def _builder(tmp_path, **general):
+    cfg = load_config('config.yaml')
+    cfg['general'].update({'source_file': str(tmp_path / 'sources.txt'),
+                           'epg_source_file': str(tmp_path / 'epg_sources.txt'),
+                           'output_file': str(tmp_path / 'playlist.m3u'),
+                           'output_epg': str(tmp_path / 'epg.xml.gz'),
+                           'output_channels': str(tmp_path / 'channels.json'),
+                           'output_stats': str(tmp_path / 'stats.json')})
+    cfg['general'].update(general)
+    cfg['cache']['enabled'] = False
+    cfg['proxy']['enabled'] = False
+    return M3UBuilder(cfg)
+
+
+class _FakeResponse:
+    def __init__(self, status):
+        self.status = status
+        self.url = 'http://example.invalid/stream.m3u8'
+        self.headers = {}
+        self.content = self
+
+    async def read(self, n=4096):
+        return b''
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [502, 404, 521])
+async def test_fatal_status_is_dropped_without_proxy_retry(tmp_path, monkeypatch, status):
+    builder = _builder(tmp_path)
+    builder.proxy_enabled = True
+    builder.proxy_socks5 = 'socks5://127.0.0.1:1080'
+    proxy_calls = []
+
+    class Session:
+        closed = False
+
+        def get(self, *args, **kwargs):
+            return _FakeResponse(status)
+
+    builder._session = Session()
+
+    async def proxy_session():
+        proxy_calls.append(1)
+        return Session()
+
+    monkeypatch.setattr(builder, '_get_proxy_session', proxy_session)
+    result = await builder.check_single_link(
+        {'url': 'http://example.invalid/stream.m3u8', 'name': 'T'},
+        asyncio.Semaphore(4),
+    )
+    assert result is None
+    assert proxy_calls == []
+
+
+@pytest.mark.asyncio
+async def test_timeout_does_not_trigger_proxy_retry(tmp_path, monkeypatch):
+    builder = _builder(tmp_path)
+    builder.proxy_enabled = True
+    builder.proxy_socks5 = 'socks5://127.0.0.1:1080'
+    proxy_calls = []
+
+    class Session:
+        closed = False
+
+        def get(self, *args, **kwargs):
+            raise asyncio.TimeoutError()
+
+    builder._session = Session()
+
+    async def proxy_session():
+        proxy_calls.append(1)
+        return Session()
+
+    monkeypatch.setattr(builder, '_get_proxy_session', proxy_session)
+    result = await builder.check_single_link(
+        {'url': 'http://example.invalid/stream.m3u8', 'name': 'T'},
+        asyncio.Semaphore(4),
+    )
+    assert result is None
+    assert proxy_calls == []
+
+
+@pytest.mark.asyncio
+async def test_connector_kwargs_uses_async_dns_and_scaled_limits(tmp_path):
+    builder = _builder(tmp_path, max_workers=384)
+    kwargs = builder._connector_kwargs()
+    assert kwargs['limit'] == 768
+    assert kwargs['limit_per_host'] == 96
+    assert kwargs['enable_cleanup_closed'] is True
+    assert kwargs['resolver'] is not None
+
+
+@pytest.mark.asyncio
+async def test_read_epg_sources_adds_urls_and_local_xml(tmp_path):
+    local_xml = tmp_path / 'extra.xml.gz'
+    xml = (b'<tv><channel id="ext1.VN"><display-name>EXT1</display-name></channel>'
+           b'<programme channel="ext1.VN" start="20261226100000 +0700">'
+           b'<title>External</title></programme></tv>')
+    with gzip.open(local_xml, 'wb') as f:
+        f.write(xml)
+    epg_sources = tmp_path / 'epg_sources.txt'
+    epg_sources.write_text(
+        '# comment\nhttps://example.invalid/epg.xml.gz [DIE]\n'
+        f'{local_xml}\n',
+        encoding='utf-8',
+    )
+    builder = _builder(tmp_path)
+    roots = builder.read_epg_sources()
+    assert builder.epg_urls == {'https://example.invalid/epg.xml.gz'}
+    assert len(roots) == 1
+    await builder.fetch_epg_and_map_ids(roots)
+    assert builder.epg_id_map.get('ext1.vn') == 'ext1.VN'
+    assert builder.xml_name_mapping.get('EXT1') == 'ext1.VN'
+    await builder.close()

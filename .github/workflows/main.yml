@@ -51,6 +51,7 @@ jobs:
           # Proxy SOCKS5 (không commit credential vào repo)
           SOCKS5_URL: ${{ secrets.SOCKS5_URL }}
         run: |
+          ulimit -n 8192
           pytest -q
           python main.py
 

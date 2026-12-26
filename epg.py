@@ -1,8 +1,10 @@
 """Pure EPG utility functions — no class dependencies."""
+from functools import lru_cache
 import re
 from datetime import datetime, timedelta, timezone
 
 
+@lru_cache(maxsize=65536)
 def parse_xmltv_datetime(dt_str):
     """Parse XMLTV date format (YYYYMMDDHHMMSS ±HHMM) into a datetime.
 
@@ -40,6 +42,7 @@ def parse_xmltv_datetime(dt_str):
         return None
 
 
+@lru_cache(maxsize=1024)
 def to_utc(dt):
     """Coerce a datetime to an aware UTC datetime.
 

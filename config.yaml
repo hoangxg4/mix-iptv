@@ -1,6 +1,8 @@
 # IPTV Playlist Generator Configuration
 general:
   source_file: sources.txt
+  # External EPG sources (one URL or local .xml/.gz path per line).
+  epg_source_file: epg_sources.txt
   output_file: playlist.m3u
   output_epg: epg.xml.gz
   output_channels: channels.json
@@ -8,9 +10,8 @@ general:
   epg_base_url: https://github.com/hoangxg4/mix-iptv/releases/latest/download
   timeout: 10
   stream_timeout: 3
-  # 192 workers: the link-check phase is ~98% of the run and the old
-  # limit_per_host=10 serialized thousands of links on the same CDN host.
-  max_workers: 192
+  # 384 workers with async DNS + scaled limit_per_host (see _connector_kwargs).
+  max_workers: 384
   epg_trim_days: 7
   spam_keywords: []
 

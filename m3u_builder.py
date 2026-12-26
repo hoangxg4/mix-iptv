@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 import unicodedata
 from aiohttp_socks import ProxyConnector
 from cache import Cache
-from config import DEFAULT_CONFIG, load_config, GROUP_PRIORITY, SPAM_KEYWORDS
+from config import DEFAULT_CONFIG, load_config, GROUP_PRIORITY, GROUP_FALLBACK_PRIORITY, SPAM_KEYWORDS
 from config import GROUP_KEYWORDS, GROUP_JUNK, COUNTRY_TOKENS, VN_BRAND_QUALIFIERS, fold_text
 from config import RE_SPECIAL_CHARS
 from config import RE_QUALITY_TOKENS, RE_MARKER_TOKENS, RE_PAREN_TAG
@@ -26,9 +26,17 @@ from config import RE_TVG_ID, RE_TVG_LOGO, RE_GROUP_TITLE, RE_TVG_URL, RE_NAT_KE
 from epg import parse_xmltv_datetime, programme_in_window, dedup_programmes
 from output import generate_channels_json, write_m3u_playlist, write_stats_json
 
+try:
+    from aiohttp.resolver import AsyncResolver as _AsyncResolver
+except ImportError:
+    _AsyncResolver = None
+
 # Logging configuration
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+# HTTP statuses that mean the stream/EPG is dead — a proxy cannot rescue them.
+_FATAL_HTTP_STATUSES = (404, 502, 521)
 
 # Connection errors that a proxy retry cannot fix (DNS failure). Empty tuple on
 # aiohttp builds without ClientConnectorDNSError, in which case the generic
@@ -49,6 +57,7 @@ class M3UBuilder:
         self.config = config or load_config()
         g = self.config['general']
         self.source_file = g['source_file']
+        self.epg_source_file = g.get('epg_source_file', 'epg_sources.txt')
         self.output_file = g['output_file']
         self.output_epg = g['output_epg']
         self.output_channels = g.get('output_channels', 'channels.json')
@@ -68,6 +77,7 @@ class M3UBuilder:
         self.proxy_enabled = p.get('enabled', False)
         self.proxy_socks5 = p.get('socks5', '')
         self._proxy_session = None
+        self._epg_fatal = set()
 
         self.epg_urls = set()
         self.unique_links = {}
@@ -81,22 +91,29 @@ class M3UBuilder:
         # Async HTTP session (initialized in async context)
         self._session = None
 
-    async def _get_session(self):
-        """Get or create the aiohttp session.
+    def _connector_kwargs(self):
+        """Shared TCPConnector kwargs: async DNS + pool sized for max_workers.
 
-        Limits are scaled off max_workers: the old fixed limit_per_host=10
-        serialized thousands of links that all live on the same CDN host, which
-        was the dominant cost of the link-check phase.
+        aiohttp's default ThreadedResolver runs getaddrinfo in the default
+        executor (8 threads on a 4-vCPU runner), which saturates under 384
+        concurrent checks. AsyncResolver resolves on the event loop instead.
         """
+        kwargs = dict(
+            limit=max(128, self.max_workers * 2),
+            limit_per_host=max(32, self.max_workers // 4),
+            ttl_dns_cache=300,
+            keepalive_timeout=30,
+            force_close=False,
+            enable_cleanup_closed=True,
+        )
+        if _AsyncResolver is not None:
+            kwargs['resolver'] = _AsyncResolver()
+        return kwargs
+
+    async def _get_session(self):
+        """Get or create the aiohttp session."""
         if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(
-                limit=max(64, self.max_workers * 2),
-                limit_per_host=max(16, self.max_workers // 4),
-                ttl_dns_cache=300,
-                keepalive_timeout=30,
-                force_close=False,
-                enable_cleanup_closed=True,
-            )
+            connector = aiohttp.TCPConnector(**self._connector_kwargs())
             timeout = aiohttp.ClientTimeout(
                 total=self.timeout,
                 sock_connect=min(5, self.timeout),
@@ -118,7 +135,7 @@ class M3UBuilder:
             return await self._get_session()
         if self._proxy_session is None or self._proxy_session.closed:
             try:
-                connector = ProxyConnector.from_url(self.proxy_socks5)
+                connector = ProxyConnector.from_url(self.proxy_socks5, **self._connector_kwargs())
                 timeout = aiohttp.ClientTimeout(total=self.stream_timeout)
                 self._proxy_session = aiohttp.ClientSession(
                     connector=connector,
@@ -267,7 +284,23 @@ class M3UBuilder:
             return 'Địa Phương'
 
         # --- Fallback: canonicalize the source group-title ---
-        return self._group_from_raw(raw_group)
+        canonical = self._group_from_raw(raw_group)
+        if canonical != 'Khác':
+            return canonical
+        return self._preserve_raw_group(raw_group)
+
+    def _preserve_raw_group(self, raw_group: str) -> str:
+        """Keep the original group-title when no canonical group matches."""
+        folded = fold_text(raw_group)
+        if not folded or folded in GROUP_JUNK:
+            return 'Khác'
+        cleaned = RE_QUALITY_TOKENS.sub(' ', raw_group)
+        cleaned = RE_PAREN_TAG.sub(' ', cleaned)
+        cleaned = re.sub(r'[\[\(\{]\s*[\]\)\}]', ' ', cleaned)
+        cleaned = ' '.join(cleaned.split()).strip(' -_|;:,')
+        if not cleaned or fold_text(cleaned) in GROUP_JUNK:
+            return 'Khác'
+        return cleaned[:60].upper()
 
     def _topic_group(self, text: str):
         """Return the canonical topic group matching this text, or None."""
@@ -310,7 +343,7 @@ class M3UBuilder:
 
     def get_sort_key(self, channel):
         group = channel['group'].upper()
-        priority = GROUP_PRIORITY.get(group, 99)
+        priority = GROUP_PRIORITY.get(group, GROUP_FALLBACK_PRIORITY)
         name = channel['name']
         # Vietnam Today always sorts last within its group
         if channel.get('_vietnam_today'):
@@ -558,25 +591,25 @@ class M3UBuilder:
                 self.add_channel(extinf, stream_url, raw_group, extra_tags=[])
 
     async def _deep_check_segment(self, session, seg_url, headers):
-        """HEAD a segment URL — returns False if 404/521 (dead segment)."""
+        """HEAD a segment URL — returns False if 404/502/521 (dead segment)."""
         try:
             async with session.head(seg_url,
-                                    timeout=aiohttp.ClientTimeout(total=3),
+                                    timeout=aiohttp.ClientTimeout(total=1.5),
                                     headers=headers) as hresp:
-                return hresp.status not in (404, 521)
+                return hresp.status not in _FATAL_HTTP_STATUSES
         except Exception:
             return True  # Network error on HEAD is non-fatal
 
     async def _deep_check_variant(self, session, var_url, headers, seg_headers):
         """Fetch a variant playlist and HEAD its first segment.
 
-        Returns False if variant itself is 404/521.
+        Returns False if variant itself is 404/502/521.
         """
         try:
             async with session.get(var_url,
-                                    timeout=aiohttp.ClientTimeout(total=5),
+                                    timeout=aiohttp.ClientTimeout(total=2.5),
                                     headers=headers) as vresp:
-                if vresp.status in (404, 521):
+                if vresp.status in _FATAL_HTTP_STATUSES:
                     return False
                 if vresp.status == 200:
                     vchunk = await vresp.content.read(4096)
@@ -594,7 +627,7 @@ class M3UBuilder:
         """Try fetching a stream URL once. Returns (data_or_None, retryable_bool).
 
         retryable=True means the failure *might* be geo-blocking and worth
-        retrying via proxy. 404/521 are fatal (never retry).
+        retrying via proxy. 404/502/521 and timeouts are fatal (never retry).
 
         After basic HTTP check, also validates HLS content and verifies
         at least one segment exists (catches undead streams where
@@ -619,12 +652,12 @@ class M3UBuilder:
                         header = chunk.strip().lower()
                         if not (header.startswith(b'#extm3u') or header.startswith(b'#ext-x-')):
                             # Not HLS content (e.g. geo-block HTML, 403 page)
-                            if res.status in (404, 521):
+                            if res.status in _FATAL_HTTP_STATUSES:
                                 return None, False  # Fatal
                             return None, True  # Retry via proxy
 
                         # Status-based filtering for HLS
-                        if res.status in (404, 521):
+                        if res.status in _FATAL_HTTP_STATUSES:
                             return None, False  # Fatal
                         if res.status != 200:
                             return None, True  # Non-success (e.g. 403) → retry via proxy
@@ -664,12 +697,12 @@ class M3UBuilder:
                         pass  # Can't deep-check, assume valid
 
                 # Non-HLS URLs: fatal on 404/521, pass through everything else
-                elif res.status in (404, 521):
+                elif res.status in _FATAL_HTTP_STATUSES:
                     return None, False
 
                 return data, False  # Success
         except asyncio.TimeoutError:
-            return None, True  # Slow/timed out — proxy may still reach it
+            return None, False  # Timed out — proxy retry costs minutes, rarely rescues
         except _FATAL_CONNECTOR_ERRORS:
             return None, False  # DNS / connection refused: a proxy cannot fix it
         except aiohttp.ClientConnectorError:
@@ -680,8 +713,8 @@ class M3UBuilder:
     async def check_single_link(self, data, semaphore):
         """Stream link check: try direct first, retry via proxy on geo-block.
 
-        - 404/521 → immediately dropped (no retry)
-        - 403 / bad content / timeout → retry via proxy once
+        - 404/502/521 / timeout → immediately dropped (no retry)
+        - 403 / bad content / connector error → retry via proxy once
         - DNS or connection refused → dropped, no proxy retry
         - Success → kept
         """
@@ -722,11 +755,14 @@ class M3UBuilder:
                         cached = await self.cache.get(cache_key)
                         if cached:
                             xml_str = cached.get('body')
-                            xml_data = xml_str.encode('utf-8')
-                            self.save_epg_raw(epg_url, xml_data)
-                            return self._parse_epg(xml_data, epg_url)
+                            xml_data = await asyncio.to_thread(xml_str.encode, 'utf-8')
+                            await asyncio.to_thread(self.save_epg_raw, epg_url, xml_data)
+                            return await asyncio.to_thread(self._parse_epg, xml_data, epg_url)
                         return None
 
+                    if res.status in (404, 410, 502, 521):
+                        self._epg_fatal.add(epg_url)
+                        return None
                     if res.status >= 400:
                         return None
 
@@ -744,19 +780,20 @@ class M3UBuilder:
 
                     # Decompress if gzipped
                     if epg_url.endswith('.gz') or res.headers.get('Content-Encoding') == 'gzip':
-                        xml_data = gzip.decompress(content)
+                        xml_data = await asyncio.to_thread(gzip.decompress, content)
                     else:
                         xml_data = content
 
-                    self.save_epg_raw(epg_url, xml_data)
+                    await asyncio.to_thread(self.save_epg_raw, epg_url, xml_data)
 
                     # Cache the raw XML data
                     if self.cache_enabled and xml_data:
                         cache_key = self.cache.make_content_hash_key(epg_url)
-                        await self.cache.set(cache_key, {'body': xml_data.decode('utf-8', errors='replace')},
+                        body = await asyncio.to_thread(xml_data.decode, 'utf-8', 'replace')
+                        await self.cache.set(cache_key, {'body': body},
                                              ttl=self.config['cache'].get('epg_ttl', 3600))
 
-                    return self._parse_epg(xml_data, epg_url)
+                    return await asyncio.to_thread(self._parse_epg, xml_data, epg_url)
 
             except Exception:
                 return None
@@ -771,6 +808,8 @@ class M3UBuilder:
         result = await self._try_fetch_epg_once(epg_url, semaphore, use_proxy=False)
         if result is not None:
             return result
+        if epg_url in self._epg_fatal:
+            return None
 
         # 2) Retry via proxy if configured
         if self.proxy_enabled and self.proxy_socks5:
@@ -778,6 +817,41 @@ class M3UBuilder:
             return result
 
         return None
+
+    def read_epg_sources(self):
+        """Load external EPG sources; return locally parsed (root, ids, mapping) tuples.
+
+        HTTP(S) URLs are added to ``self.epg_urls`` alongside X-TVG-URL/epgList
+        entries. Local ``.xml`` / ``.xml.gz`` paths are parsed immediately.
+        """
+        local = []
+        if not self.epg_source_file or not os.path.exists(self.epg_source_file):
+            return local
+        with open(self.epg_source_file, 'r', encoding='utf-8') as f:
+            for raw in f:
+                line = raw.strip().replace('[DIE]', '').strip()
+                if not line or line.startswith('#'):
+                    continue
+                if line.startswith('http://') or line.startswith('https://'):
+                    self.epg_urls.add(line)
+                elif os.path.isfile(line) and (line.endswith('.xml') or line.endswith('.gz')):
+                    try:
+                        if line.endswith('.gz'):
+                            with gzip.open(line, 'rb') as gf:
+                                data = gf.read()
+                        else:
+                            with open(line, 'rb') as xf:
+                                data = xf.read()
+                    except OSError:
+                        continue
+                    parsed = self._parse_epg(data, line)
+                    if parsed:
+                        local.append(parsed)
+                else:
+                    logger.warning("Bỏ qua EPG source không hợp lệ: %s", line)
+        if local:
+            logger.info("Đã nạp %d EPG nguồn local từ %s", len(local), self.epg_source_file)
+        return local
 
     def _parse_epg(self, xml_data, epg_url):
         """Parse EPG XML bytes into (root, local_ids, local_mapping)."""
@@ -824,8 +898,12 @@ class M3UBuilder:
         logger.debug("Saved raw EPG to %s", path)
         return path
 
-    async def fetch_epg_and_map_ids(self):
+    async def fetch_epg_and_map_ids(self, local_roots=()):
         """Fetch all EPG sources asynchronously and build ID maps."""
+        for root, local_ids, local_mapping in local_roots:
+            self.epg_xml_roots.append(root)
+            self.epg_id_map.update(local_ids)
+            self.xml_name_mapping.update(local_mapping)
         if not self.epg_urls:
             return
         logger.info("Đang tải và xử lý EPG đồng thời... (%d nguồn)", len(self.epg_urls))
@@ -843,14 +921,30 @@ class M3UBuilder:
         """Lenient stream link check.
 
         Only filters out unreachable links. Accepts any HTTP response
-        (403/521 etc.) to avoid geo-blocking false positives.
+        (403 etc.) to avoid geo-blocking false positives. Uses a bounded worker
+        pool so 43k links do not allocate 43k coroutines/connection slots.
         """
         if not self.unique_links:
             return []
-        link_sem = asyncio.Semaphore(self.max_workers)
-        check_tasks = [self.check_single_link(d, link_sem) for d in self.unique_links.values()]
-        results = await asyncio.gather(*check_tasks)
-        working = [r for r in results if r is not None]
+        items = list(self.unique_links.values())
+        sem = asyncio.Semaphore(self.max_workers)
+        queue = asyncio.Queue()
+        for item in items:
+            queue.put_nowait(item)
+        results = []
+
+        async def worker():
+            while True:
+                try:
+                    data = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                res = await self.check_single_link(data, sem)
+                if res is not None:
+                    results.append(res)
+
+        await asyncio.gather(*(worker() for _ in range(min(self.max_workers, len(items)))))
+        working = results
         logger.info("Link check: %d/%d links sống", len(working), len(self.unique_links))
         return working
 
@@ -894,9 +988,10 @@ class M3UBuilder:
             # reason to pay for them one after the other (EPG used to add minutes
             # of wall clock on top of an already long run).
             logger.info("Đang kiểm tra sơ bộ stream links (lỏng) song song với tải EPG...")
+            local_epg_roots = self.read_epg_sources()
             working_links, _ = await asyncio.gather(
                 self._check_all_links(),
-                self.fetch_epg_and_map_ids(),
+                self.fetch_epg_and_map_ids(local_epg_roots),
             )
 
             # Phase 4: Group channels and build final playlist
@@ -937,48 +1032,10 @@ class M3UBuilder:
             # Phase 6: Write trimmed EPG with programme dedup + size safety cap
             if self.epg_xml_roots:
                 logger.info("Đang trích xuất cấu trúc EPG tinh gọn...")
-                root_out = ET.Element("tv")
-                added_ch = set()
-
-                # --- Channel entries: only include matched channels ---
-                if self.final_used_ids:
-                    for root_in in self.epg_xml_roots:
-                        for elem in root_in.findall('channel'):
-                            ch_id = elem.get('id')
-                            if ch_id in self.final_used_ids and ch_id not in added_ch:
-                                root_out.append(elem)
-                                added_ch.add(ch_id)
-
-                # --- Programme entries: only for matched channels + date-window ---
-                # Collect programmes for channels in the final playlist
                 now = datetime.now(timezone.utc)
                 window_start = now - timedelta(days=1)   # 1 day history
                 window_end = now + timedelta(days=self.epg_trim_days)
-
-                all_programmes = []
-                for root_in in self.epg_xml_roots:
-                    for elem in root_in.findall('programme'):
-                        ch = elem.get('channel')
-                        if ch in added_ch and programme_in_window(elem, window_start, window_end):
-                            all_programmes.append(elem)
-
-                logger.info(
-                    "EPG time window: [now - 1d, now + %dd] — collecting programmes...",
-                    self.epg_trim_days,
-                )
-
-                deduped = dedup_programmes(all_programmes)
-
-                for prog in deduped:
-                    root_out.append(prog)
-
-                tree = ET.ElementTree(root_out)
-                ET.indent(tree, space="  ", level=0)
-                if self.output_epg.endswith('.gz'):
-                    with gzip.open(self.output_epg, 'wb') as f:
-                        tree.write(f, encoding='utf-8', xml_declaration=True)
-                else:
-                    tree.write(self.output_epg, encoding='utf-8', xml_declaration=True)
+                await asyncio.to_thread(self._write_trimmed_epg, window_start, window_end)
 
             # Phase 7: Generate channels.json + stats.json
             if self.final_playlist:
@@ -988,6 +1045,44 @@ class M3UBuilder:
             logger.info("Hoàn tất! Đã xử lý playlist thành công.")
         finally:
             await self.close()
+
+    def _write_trimmed_epg(self, window_start, window_end):
+        """Build and write the trimmed EPG window (CPU-bound, run in a thread)."""
+        root_out = ET.Element("tv")
+        added_ch = set()
+
+        # --- Channel entries: only include matched channels ---
+        if self.final_used_ids:
+            for root_in in self.epg_xml_roots:
+                for elem in root_in.findall('channel'):
+                    ch_id = elem.get('id')
+                    if ch_id in self.final_used_ids and ch_id not in added_ch:
+                        root_out.append(elem)
+                        added_ch.add(ch_id)
+
+        # --- Programme entries: only for matched channels + date-window ---
+        all_programmes = []
+        for root_in in self.epg_xml_roots:
+            for elem in root_in.findall('programme'):
+                ch = elem.get('channel')
+                if ch in added_ch and programme_in_window(elem, window_start, window_end):
+                    all_programmes.append(elem)
+
+        logger.info(
+            "EPG time window: [now - 1d, now + %dd] — collecting programmes...",
+            self.epg_trim_days,
+        )
+
+        for prog in dedup_programmes(all_programmes):
+            root_out.append(prog)
+
+        tree = ET.ElementTree(root_out)
+        ET.indent(tree, space="  ", level=0)
+        if self.output_epg.endswith('.gz'):
+            with gzip.open(self.output_epg, 'wb') as f:
+                tree.write(f, encoding='utf-8', xml_declaration=True)
+        else:
+            tree.write(self.output_epg, encoding='utf-8', xml_declaration=True)
 
 
 # ---------------------------------------------------------------------------

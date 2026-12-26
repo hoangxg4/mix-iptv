@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONFIG = {
     'general': {
         'source_file': 'sources.txt',
+        'epg_source_file': 'epg_sources.txt',
         'output_file': 'playlist.m3u',
         'output_epg': 'epg.xml.gz',
         'output_channels': 'channels.json',
@@ -92,7 +93,7 @@ GROUP_PRIORITY = {
     'VTV': 1, 'HTV': 2, 'VTC': 3, 'VTVCAB / ON': 4, 'VTVPRIME': 5, 'K+': 6,
     'SCTV': 7, 'THỂ THAO': 8, 'PHIM TRUYỆN': 9, 'TIN TỨC': 10,
     'THIẾU NHI': 11, 'ÂM NHẠC': 12, 'TÀI LIỆU': 13, 'GIẢI TRÍ': 14,
-    'QUỐC TẾ': 15, 'ĐỊA PHƯƠNG': 16, 'RADIO': 17, 'TÔN GIÁO': 18, 'KHÁC': 19,
+    'QUỐC TẾ': 15, 'ĐỊA PHƯƠNG': 16, 'RADIO': 17, 'TÔN GIÁO': 18, 'KHÁC': 99,
 }
 
 # Canonical display order for groups that are not in GROUP_PRIORITY.

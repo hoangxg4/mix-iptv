@@ -1,0 +1,5 @@
+# External EPG sources — one URL or local .xml/.gz path per line.
+# These are loaded in addition to #EXTM3U X-TVG-URL / JSON epgList entries
+# found in sources.txt. Lines starting with # or tagged [DIE] are ignored.
+# Example:
+# https://example.com/epg.xml.gz
