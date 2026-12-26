@@ -15,7 +15,8 @@ import pytest
 
 import config as config_module
 from config import DEFAULT_CONFIG, load_config
-from epg import parse_xmltv_datetime, programme_in_window
+from epg import parse_xmltv_datetime, programme_in_window, to_utc
+from m3u_builder import M3UBuilder
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +116,54 @@ def test_programme_in_window_unparseable_start_is_kept():
 def test_parse_xmltv_datetime_pads_short_form():
     """Date-only values are padded, not rejected."""
     assert parse_xmltv_datetime('20261201') == datetime(2026, 12, 1, 0, 0, 0)
+
+
+def test_to_utc_clamps_out_of_range_positive_offset():
+    dt = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=14)))
+    assert to_utc(dt) == datetime.min.replace(tzinfo=timezone.utc)
+
+
+def test_to_utc_clamps_out_of_range_negative_offset():
+    dt = datetime(9999, 12, 31, 23, 0, tzinfo=timezone(-timedelta(hours=14)))
+    assert to_utc(dt) == datetime.max.replace(tzinfo=timezone.utc)
+
+
+def test_to_utc_normal_aware_conversion_is_unchanged():
+    dt = datetime(2026, 12, 1, 6, 0, tzinfo=timezone(timedelta(hours=7)))
+    assert to_utc(dt) == datetime(2026, 11, 30, 23, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize('start', [
+    '00010101000000 +1400',
+    '99991231235959 -1400',
+    '00010101000000 +2359',
+    '99991231235959 -2359',
+])
+def test_programme_in_window_extreme_offset_dates_do_not_raise(start):
+    window_start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    window_end = datetime(2026, 12, 8, tzinfo=timezone.utc)
+    assert programme_in_window(_prog(start), window_start, window_end) is False
+
+
+@pytest.mark.asyncio
+async def test_run_closes_session_on_exception(tmp_path, monkeypatch):
+    source = tmp_path / 'sources.txt'
+    source.write_text('http://example.invalid/live.m3u8\n', encoding='utf-8')
+    cfg = load_config('config.yaml')
+    cfg['general']['source_file'] = str(source)
+    cfg['cache']['enabled'] = False
+    builder = M3UBuilder(cfg)
+    sessions = []
+
+    async def boom(self, url, sem):
+        sessions.append(await self._get_session())
+        raise RuntimeError('simulated phase failure')
+
+    monkeypatch.setattr(M3UBuilder, 'process_source', boom)
+    with pytest.raises(RuntimeError, match='simulated phase failure'):
+        await builder.run()
+    assert len(sessions) == 1 and sessions[0].closed
+    assert builder._session is None
 
 
 # ---------------------------------------------------------------------------

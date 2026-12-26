@@ -46,13 +46,20 @@ def to_utc(dt):
     XMLTV dates normally carry a ``±HHMM`` offset, but plenty of EPG feeds
     omit it (or use a date-only value). Comparing an offset-naive datetime
     with an aware one raises ``TypeError``, so naive values are assumed to be
-    UTC instead of letting the whole EPG export blow up.
+    UTC instead of letting the whole EPG export blow up. Extreme XMLTV dates
+    near ``datetime.min`` / ``datetime.max`` with an offset can overflow during
+    ``astimezone``; clamp those to the nearest representable UTC bound.
     """
     if dt is None:
         return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except (OverflowError, OSError):
+        offset = dt.utcoffset() or timedelta(0)
+        bound = datetime.min if offset > timedelta(0) else datetime.max
+        return bound.replace(tzinfo=timezone.utc)
 
 
 def programme_in_window(prog, window_start, window_end):

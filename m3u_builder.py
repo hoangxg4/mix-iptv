@@ -864,128 +864,130 @@ class M3UBuilder:
             logger.error("Không tìm thấy file nguồn: %s", self.source_file)
             return
 
-        logger.info("Đang xử lý và dọn dẹp các liên kết trong sources.txt...")
-        with open(self.source_file, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
+        try:
+            logger.info("Đang xử lý và dọn dẹp các liên kết trong sources.txt...")
+            with open(self.source_file, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
 
-        unique_urls = []
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            raw_url = line.replace('[DIE]', '').strip()
-            if raw_url.startswith("http") and raw_url not in unique_urls:
-                unique_urls.append(raw_url)
+            unique_urls = []
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                raw_url = line.replace('[DIE]', '').strip()
+                if raw_url.startswith("http") and raw_url not in unique_urls:
+                    unique_urls.append(raw_url)
 
-        # Phase 1: Fetch all sources concurrently
-        source_sem = asyncio.Semaphore(10)
-        source_tasks = [self.process_source(url, source_sem) for url in unique_urls]
-        await asyncio.gather(*source_tasks)
+            # Phase 1: Fetch all sources concurrently
+            source_sem = asyncio.Semaphore(10)
+            source_tasks = [self.process_source(url, source_sem) for url in unique_urls]
+            await asyncio.gather(*source_tasks)
 
-        # Update source status file
-        with open(self.source_file, 'w', encoding='utf-8') as f:
-            for url in unique_urls:
-                status_suffix = " [DIE]" if not self.source_status.get(url, True) else ""
-                f.write(f"{url}{status_suffix}\n")
+            # Update source status file
+            with open(self.source_file, 'w', encoding='utf-8') as f:
+                for url in unique_urls:
+                    status_suffix = " [DIE]" if not self.source_status.get(url, True) else ""
+                    f.write(f"{url}{status_suffix}\n")
 
-        # Phase 2 + 3 run concurrently: the link check never touches the EPG
-        # state and the EPG fetch never touches the stream list, so there is no
-        # reason to pay for them one after the other (EPG used to add minutes
-        # of wall clock on top of an already long run).
-        logger.info("Đang kiểm tra sơ bộ stream links (lỏng) song song với tải EPG...")
-        working_links, _ = await asyncio.gather(
-            self._check_all_links(),
-            self.fetch_epg_and_map_ids(),
-        )
-
-        # Phase 4: Group channels and build final playlist
-        logger.info("Đang đồng bộ Metadata để gộp nhóm Multi-source...")
-        grouped_channels = {}
-        for ch in working_links:
-            cname = ch['name']
-            if cname not in grouped_channels:
-                grouped_channels[cname] = []
-            grouped_channels[cname].append(ch)
-
-        self.final_playlist = []
-        for cname, links in grouped_channels.items():
-            best_id = ""
-            for l in links:
-                pid = self.get_best_id_match(cname, l['tvg_id'])
-                if pid:
-                    best_id = pid
-                    break
-            best_logo = ""
-            for l in links:
-                if l['tvg_logo']:
-                    best_logo = l['tvg_logo']
-                    break
-            primary = links[0]
-            primary['final_id'] = best_id
-            primary['final_logo'] = best_logo
-            if best_id:
-                self.final_used_ids.add(best_id)
-            primary['fallback_urls'] = [l['url'] for l in links[1:]]
-            self.final_playlist.append(primary)
-
-        self.final_playlist.sort(key=self.get_sort_key)
-
-        # Phase 5: Write output playlist
-        write_m3u_playlist(self.final_playlist, self.output_file, self.epg_base_url, self.output_epg)
-
-        # Phase 6: Write trimmed EPG with programme dedup + size safety cap
-        if self.epg_xml_roots:
-            logger.info("Đang trích xuất cấu trúc EPG tinh gọn...")
-            root_out = ET.Element("tv")
-            added_ch = set()
-
-            # --- Channel entries: only include matched channels ---
-            if self.final_used_ids:
-                for root_in in self.epg_xml_roots:
-                    for elem in root_in.findall('channel'):
-                        ch_id = elem.get('id')
-                        if ch_id in self.final_used_ids and ch_id not in added_ch:
-                            root_out.append(elem)
-                            added_ch.add(ch_id)
-
-            # --- Programme entries: only for matched channels + date-window ---
-            # Collect programmes for channels in the final playlist
-            now = datetime.now(timezone.utc)
-            window_start = now - timedelta(days=1)   # 1 day history
-            window_end = now + timedelta(days=self.epg_trim_days)
-
-            all_programmes = []
-            for root_in in self.epg_xml_roots:
-                for elem in root_in.findall('programme'):
-                    ch = elem.get('channel')
-                    if ch in added_ch and programme_in_window(elem, window_start, window_end):
-                        all_programmes.append(elem)
-
-            logger.info(
-                "EPG time window: [now - 1d, now + %dd] — collecting programmes...",
-                self.epg_trim_days,
+            # Phase 2 + 3 run concurrently: the link check never touches the EPG
+            # state and the EPG fetch never touches the stream list, so there is no
+            # reason to pay for them one after the other (EPG used to add minutes
+            # of wall clock on top of an already long run).
+            logger.info("Đang kiểm tra sơ bộ stream links (lỏng) song song với tải EPG...")
+            working_links, _ = await asyncio.gather(
+                self._check_all_links(),
+                self.fetch_epg_and_map_ids(),
             )
 
-            deduped = dedup_programmes(all_programmes)
+            # Phase 4: Group channels and build final playlist
+            logger.info("Đang đồng bộ Metadata để gộp nhóm Multi-source...")
+            grouped_channels = {}
+            for ch in working_links:
+                cname = ch['name']
+                if cname not in grouped_channels:
+                    grouped_channels[cname] = []
+                grouped_channels[cname].append(ch)
 
-            for prog in deduped:
-                root_out.append(prog)
+            self.final_playlist = []
+            for cname, links in grouped_channels.items():
+                best_id = ""
+                for l in links:
+                    pid = self.get_best_id_match(cname, l['tvg_id'])
+                    if pid:
+                        best_id = pid
+                        break
+                best_logo = ""
+                for l in links:
+                    if l['tvg_logo']:
+                        best_logo = l['tvg_logo']
+                        break
+                primary = links[0]
+                primary['final_id'] = best_id
+                primary['final_logo'] = best_logo
+                if best_id:
+                    self.final_used_ids.add(best_id)
+                primary['fallback_urls'] = [l['url'] for l in links[1:]]
+                self.final_playlist.append(primary)
 
-            tree = ET.ElementTree(root_out)
-            ET.indent(tree, space="  ", level=0)
-            if self.output_epg.endswith('.gz'):
-                with gzip.open(self.output_epg, 'wb') as f:
-                    tree.write(f, encoding='utf-8', xml_declaration=True)
-            else:
-                tree.write(self.output_epg, encoding='utf-8', xml_declaration=True)
+            self.final_playlist.sort(key=self.get_sort_key)
 
-        # Phase 7: Generate channels.json + stats.json
-        if self.final_playlist:
-            generate_channels_json(self.final_playlist, self.output_channels, logger)
-            write_stats_json(self.final_playlist, self.output_stats, logger)
+            # Phase 5: Write output playlist
+            write_m3u_playlist(self.final_playlist, self.output_file, self.epg_base_url, self.output_epg)
 
-        logger.info("Hoàn tất! Đã xử lý playlist thành công.")
-        await self.close()
+            # Phase 6: Write trimmed EPG with programme dedup + size safety cap
+            if self.epg_xml_roots:
+                logger.info("Đang trích xuất cấu trúc EPG tinh gọn...")
+                root_out = ET.Element("tv")
+                added_ch = set()
+
+                # --- Channel entries: only include matched channels ---
+                if self.final_used_ids:
+                    for root_in in self.epg_xml_roots:
+                        for elem in root_in.findall('channel'):
+                            ch_id = elem.get('id')
+                            if ch_id in self.final_used_ids and ch_id not in added_ch:
+                                root_out.append(elem)
+                                added_ch.add(ch_id)
+
+                # --- Programme entries: only for matched channels + date-window ---
+                # Collect programmes for channels in the final playlist
+                now = datetime.now(timezone.utc)
+                window_start = now - timedelta(days=1)   # 1 day history
+                window_end = now + timedelta(days=self.epg_trim_days)
+
+                all_programmes = []
+                for root_in in self.epg_xml_roots:
+                    for elem in root_in.findall('programme'):
+                        ch = elem.get('channel')
+                        if ch in added_ch and programme_in_window(elem, window_start, window_end):
+                            all_programmes.append(elem)
+
+                logger.info(
+                    "EPG time window: [now - 1d, now + %dd] — collecting programmes...",
+                    self.epg_trim_days,
+                )
+
+                deduped = dedup_programmes(all_programmes)
+
+                for prog in deduped:
+                    root_out.append(prog)
+
+                tree = ET.ElementTree(root_out)
+                ET.indent(tree, space="  ", level=0)
+                if self.output_epg.endswith('.gz'):
+                    with gzip.open(self.output_epg, 'wb') as f:
+                        tree.write(f, encoding='utf-8', xml_declaration=True)
+                else:
+                    tree.write(self.output_epg, encoding='utf-8', xml_declaration=True)
+
+            # Phase 7: Generate channels.json + stats.json
+            if self.final_playlist:
+                generate_channels_json(self.final_playlist, self.output_channels, logger)
+                write_stats_json(self.final_playlist, self.output_stats, logger)
+
+            logger.info("Hoàn tất! Đã xử lý playlist thành công.")
+        finally:
+            await self.close()
 
 
 # ---------------------------------------------------------------------------
