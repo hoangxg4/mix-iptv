@@ -17,6 +17,8 @@ general:
   # 384 workers with async DNS + scaled limit_per_host (see _connector_kwargs).
   max_workers: 384
   epg_trim_days: 7
+  # Tự xoá link/nguồn đã gắn [DIE] sau N ngày (0 = tắt, giữ lại mãi).
+  die_cleanup_days: 30
   spam_keywords: []
 
 cache:

@@ -29,6 +29,7 @@ DEFAULT_CONFIG = {
         'max_workers': 64,
         'spam_keywords': [],
         'epg_trim_days': 7,
+        'die_cleanup_days': 30,
     },
     'cache': {
         'enabled': True,

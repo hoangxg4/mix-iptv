@@ -1,5 +1,5 @@
 # Xtream Codes providers — one entry per line.
-# Lines starting with # or tagged [DIE] are ignored.
+# Lines starting with # or tagged [DIE] are ignored; dead entries are auto-removed after 30 days.
 # Format: xtream://USER:PASSWORD@HOST[:PORT][/base]
 #         xtreams://USER:PASSWORD@HOST[:PORT][/base]  (https)
 #         https://HOST/player_api.php?username=USER&password=PASS

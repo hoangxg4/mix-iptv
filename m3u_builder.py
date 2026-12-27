@@ -27,8 +27,8 @@ from config import RE_TVG_ID, RE_TVG_LOGO, RE_GROUP_TITLE, RE_TVG_URL, RE_NAT_KE
 from epg import parse_xmltv_datetime, programme_in_window, dedup_programmes
 from output import generate_channels_json, write_m3u_playlist, write_stats_json
 from providers import (
-    StalkerPortal, fetch_xtream, parse_provider_line, provider_label,
-    stalker_stream_url, xtream_stream_url,
+    StalkerPortal, date_stamp, fetch_xtream, parse_provider_line, provider_label,
+    split_die_marker, stalker_stream_url, xtream_stream_url,
 )
 
 try:
@@ -80,6 +80,8 @@ class M3UBuilder:
         self.spam_keywords = g['spam_keywords']
         self.epg_base_url = g.get('epg_base_url', 'https://github.com/hoangxg4/mix-iptv/releases/latest/download')
         self.epg_trim_days = g.get('epg_trim_days', 7)
+        self.die_cleanup_days = max(0, int(g.get('die_cleanup_days', 30) or 0))
+        self._die_dates = {}
 
         c = self.config['cache']
         self.cache = Cache(cache_dir=c['dir'], default_ttl=c['epg_ttl'])
@@ -648,24 +650,83 @@ class M3UBuilder:
             ))
         return rows, None
 
+    def _die_cutoff(self):
+        if self.die_cleanup_days <= 0:
+            return None
+        return date_stamp() - timedelta(days=self.die_cleanup_days)
+
+    def _is_expired_die(self, died_on, has_die):
+        cutoff = self._die_cutoff()
+        return bool(has_die and cutoff is not None and
+                    (died_on or date_stamp()) <= cutoff)
+
+    def _track_die(self, key, died_on, has_die):
+        if has_die:
+            self._die_dates.setdefault(key, died_on or date_stamp())
+
+    def _status_suffix(self, key):
+        if self.source_status.get(key, True):
+            if key in self._die_dates:
+                del self._die_dates[key]
+            return ''
+        died_on = self._die_dates.setdefault(key, date_stamp())
+        return f" [DIE {died_on.isoformat()}]"
+
+    def _read_sources_file(self):
+        """Read IPTV M3U sources, dropping [DIE] lines older than N days."""
+        if not self.source_file or not os.path.exists(self.source_file):
+            return [], 0
+        with open(self.source_file, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+        unique_urls = []
+        pruned = 0
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            clean, died_on, has_die = split_die_marker(line)
+            if not clean.startswith('http'):
+                continue
+            if self._is_expired_die(died_on, has_die):
+                pruned += 1
+                continue
+            self._track_die(clean, died_on, has_die)
+            if clean not in unique_urls:
+                unique_urls.append(clean)
+        return unique_urls, pruned
+
+    def _write_sources_file(self, unique_urls):
+        with open(self.source_file, 'w', encoding='utf-8') as f:
+            for url in unique_urls:
+                f.write(f"{url}{self._status_suffix(url)}\n")
+
     def _read_provider_entries(self, path, expected):
         """Read a dedicated Xtream/Stalker source file, keeping its comments."""
         if not path or not os.path.exists(path):
-            return [], {}
+            return [], {}, 0
         with open(path, 'r', encoding='utf-8') as f:
             lines = [ln.strip() for ln in f if ln.strip()]
+        kept = []
         entries = {}
+        pruned = 0
         for ln in lines:
-            if '[DIE]' in ln or ln.startswith('#'):
+            if ln.startswith('#'):
+                kept.append(ln)
                 continue
-            info = parse_provider_line(ln, expected)
+            clean, died_on, has_die = split_die_marker(ln)
+            if self._is_expired_die(died_on, has_die):
+                pruned += 1
+                continue
+            self._track_die(clean, died_on, has_die)
+            kept.append(clean)
+            info = parse_provider_line(clean, expected)
             if info is not None:
-                entries[ln] = info
+                entries[clean] = info
             else:
-                other = parse_provider_line(ln)
+                other = parse_provider_line(clean)
                 if other is not None:
                     logger.warning("Bỏ qua %s trong %s (cần %s)", provider_label(other), path, expected)
-        return lines, entries
+        return kept, entries, pruned
 
     def _write_provider_entries(self, path, lines, entries):
         if not path or not lines:
@@ -673,8 +734,7 @@ class M3UBuilder:
         with open(path, 'w', encoding='utf-8') as f:
             for ln in lines:
                 if ln in entries:
-                    suffix = " [DIE]" if not self.source_status.get(ln, True) else ""
-                    f.write(f"{ln}{suffix}\n")
+                    f.write(f"{ln}{self._status_suffix(ln)}\n")
                 else:
                     f.write(f"{ln}\n")
 
@@ -944,7 +1004,7 @@ class M3UBuilder:
             return local
         with open(self.epg_source_file, 'r', encoding='utf-8') as f:
             for raw in f:
-                line = raw.strip().replace('[DIE]', '').strip()
+                line = split_die_marker(raw)[0]
                 if not line or line.startswith('#'):
                     continue
                 if line.startswith('http://') or line.startswith('https://'):
@@ -1110,17 +1170,10 @@ class M3UBuilder:
 
         try:
             logger.info("Đang xử lý và dọn dẹp các liên kết trong sources.txt, xtream_sources.txt, stalker_sources.txt...")
-            with open(self.source_file, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-
-            unique_urls = []
-            for line in lines:
-                line = line.strip()
-                if not line:
-                    continue
-                raw_url = line.replace('[DIE]', '').strip()
-                if raw_url.startswith("http") and raw_url not in unique_urls:
-                    unique_urls.append(raw_url)
+            unique_urls, pruned = self._read_sources_file()
+            if pruned:
+                logger.info("Tự dọn %d link [DIE] quá %d ngày trong %s",
+                            pruned, self.die_cleanup_days, self.source_file)
 
             # Phase 1: Fetch all sources concurrently
             source_sem = asyncio.Semaphore(10)
@@ -1128,17 +1181,17 @@ class M3UBuilder:
             provider_files = []
             for path, kind in ((self.xtream_source_file, 'xtream'),
                                (self.stalker_source_file, 'stalker')):
-                lines, entries = self._read_provider_entries(path, kind)
-                if lines:
-                    provider_files.append((path, lines, entries))
+                kept, entries, pruned = self._read_provider_entries(path, kind)
+                if kept:
+                    provider_files.append((path, kept, entries))
+                if pruned:
+                    logger.info("Tự dọn %d provider [DIE] quá %d ngày trong %s",
+                                pruned, self.die_cleanup_days, path)
                 source_tasks += [self.process_provider(ln, source_sem) for ln in entries]
             await asyncio.gather(*source_tasks)
 
             # Update source status file
-            with open(self.source_file, 'w', encoding='utf-8') as f:
-                for url in unique_urls:
-                    status_suffix = " [DIE]" if not self.source_status.get(url, True) else ""
-                    f.write(f"{url}{status_suffix}\n")
+            self._write_sources_file(unique_urls)
             for path, lines, entries in provider_files:
                 self._write_provider_entries(path, lines, entries)
 

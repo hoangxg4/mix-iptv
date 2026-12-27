@@ -78,14 +78,15 @@ def test_split_provider_files_keep_comments_and_filter_kind(tmp_path):
     cfg['cache']['enabled'] = False
     cfg['proxy']['enabled'] = False
     builder = m3u_builder.M3UBuilder(cfg)
-    xlines, xentries = builder._read_provider_entries(str(xtream), 'xtream')
-    slines, sentries = builder._read_provider_entries(str(stalker), 'stalker')
+    xlines, xentries, xpruned = builder._read_provider_entries(str(xtream), 'xtream')
+    slines, sentries, spruned = builder._read_provider_entries(str(stalker), 'stalker')
     assert list(xentries) == ['xtream://u:p@x.test']
-    assert sentries == {}
-    builder.source_status['stalker://00:1A:79:00:13:08@y.test/c [DIE]'] = False
+    assert list(sentries) == ['stalker://00:1A:79:00:13:08@y.test/c']
+    assert xpruned == spruned == 0
+    builder.source_status['stalker://00:1A:79:00:13:08@y.test/c'] = False
     builder._write_provider_entries(str(stalker), slines, sentries)
     assert stalker.read_text(encoding='utf-8') == (
-        '# stalker list\nstalker://00:1A:79:00:13:08@y.test/c [DIE]\n'
+        f'# stalker list\nstalker://00:1A:79:00:13:08@y.test/c [DIE {m3u_builder.date_stamp().isoformat()}]\n'
     )
     assert xtream.read_text(encoding='utf-8').startswith('# xtream list\n')
 

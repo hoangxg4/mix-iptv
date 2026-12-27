@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlunparse
 
 import aiohttp
@@ -22,6 +23,33 @@ STB_VER = (
 )
 TOKEN_TTL = 240
 MAC_RE = re.compile(r'^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$')
+DIE_MARKER_RE = re.compile(r'\s*\[DIE(?:\s*[:=]?\s*(\d{4}-\d{2}-\d{2}))?\]\s*$', re.IGNORECASE)
+
+
+def split_die_marker(line):
+    """Strip a [DIE] / [DIE YYYY-MM-DD] suffix; return (clean_line, died_on, has_die).
+
+    ``died_on`` is a ``date`` when the marker carries a valid date, ``None``
+    for a legacy undated [DIE] marker or a live line; ``has_die`` distinguishes
+    the two.
+    """
+    text = (line or '').strip()
+    match = DIE_MARKER_RE.search(text)
+    if not match:
+        return text, None, False
+    clean = text[:match.start()].strip()
+    raw_date = match.group(1)
+    if not raw_date:
+        return clean, None, True
+    try:
+        return clean, datetime.strptime(raw_date, '%Y-%m-%d').date(), True
+    except ValueError:
+        return clean, None, True
+
+
+def date_stamp():
+    """UTC calendar date used for new [DIE YYYY-MM-DD] markers."""
+    return datetime.now(timezone.utc).date()
 
 
 def parse_provider_line(line, expected=None):
@@ -38,7 +66,7 @@ def parse_provider_line(line, expected=None):
       stalkers://MAC@HOST[:PORT][/c]              (https)
       http(s)://HOST[/c]|MAC=XX:XX:XX:XX:XX:XX
     """
-    raw = (line or '').strip().replace('[DIE]', '').strip()
+    raw = split_die_marker(line)[0]
     if not raw or raw.startswith('#'):
         return None
     info = _parse_provider_entry(raw)

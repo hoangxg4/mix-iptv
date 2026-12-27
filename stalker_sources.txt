@@ -1,5 +1,5 @@
 # Stalker / Ministra Portal providers — one entry per line.
-# Lines starting with # or tagged [DIE] are ignored.
+# Lines starting with # or tagged [DIE] are ignored; dead entries are auto-removed after 30 days.
 # Format: stalker://MAC@HOST[:PORT][/c]
 #         stalkers://MAC@HOST[:PORT][/c]  (https)
 #         http(s)://HOST[/c]|MAC=XX:XX:XX:XX:XX:XX
