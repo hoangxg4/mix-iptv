@@ -4,6 +4,7 @@ import os
 import re
 
 from config import GROUP_PRIORITY, GROUP_FALLBACK_PRIORITY, fold_text
+from m3u_parse import parse_stream_url
 
 
 def _slug(value):
@@ -66,6 +67,9 @@ def generate_channels_json(final_playlist, output_channels, logger=None):
             stream_links = []
             primary_url = ch.get('url', '')
             if primary_url:
+                _, pipe_headers = parse_stream_url(primary_url)
+                req_headers = dict(ch.get('headers') or {})
+                req_headers.update(pipe_headers)
                 stream_links.append({
                     'id': f'{ch_id}-s1',
                     'name': 'Server 1',
@@ -75,10 +79,11 @@ def generate_channels_json(final_playlist, output_channels, logger=None):
                     'enableP2P': False,
                     'subtitles': None,
                     'remote_data': None,
-                    'request_headers': None,
+                    'request_headers': req_headers or None,
                     'comments': None,
                 })
             for fb_idx, fb_url in enumerate(ch.get('fallback_urls', [])):
+                _, fb_headers = parse_stream_url(fb_url)
                 stream_links.append({
                     'id': f'{ch_id}-s{fb_idx + 2}',
                     'name': f'Server {fb_idx + 2}',
@@ -88,7 +93,7 @@ def generate_channels_json(final_playlist, output_channels, logger=None):
                     'enableP2P': False,
                     'subtitles': None,
                     'remote_data': None,
-                    'request_headers': None,
+                    'request_headers': fb_headers or None,
                     'comments': None,
                 })
 
@@ -219,6 +224,14 @@ def write_m3u_playlist(final_playlist, output_file, epg_base_url, output_epg):
             f.write(f"#EXTGRP:{ch['group']}\n")
             for t in ch['extra_tags']:
                 f.write(t + "\n")
-            f.write(ch['url'] + "\n")
-            for fb_url in ch.get('fallback_urls', []):
-                f.write(fb_url + "\n")
+            self_headers = ch.get('headers') or {}
+            existing = set(ch['extra_tags'])
+            for url in [ch['url'], *ch.get('fallback_urls', [])]:
+                clean_url, pipe_headers = parse_stream_url(url)
+                merged = dict(self_headers)
+                merged.update(pipe_headers)
+                for tag, hname in (('#EXTVLCOPT:http-user-agent=', 'User-Agent'),
+                                   ('#EXTVLCOPT:http-referrer=', 'Referer')):
+                    if hname in merged and tag not in existing:
+                        f.write(f'{tag}{merged[hname]}\n')
+                f.write(clean_url + "\n")

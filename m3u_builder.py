@@ -25,6 +25,8 @@ from config import RE_BRAND_NUM, RE_KPLUS, RE_KPLUS_NUM, RE_DUP_TOKEN, RE_HAS_LE
 from config import RE_INTL
 from config import RE_TVG_ID, RE_TVG_LOGO, RE_GROUP_TITLE, RE_TVG_URL, RE_NAT_KEY
 from epg import parse_xmltv_datetime, programme_in_window, dedup_programmes
+from health import HealthStore, classify_status, FATAL_STATUSES, BLOCKED_STATUSES
+from m3u_parse import first_unquoted_comma, parse_m3u, parse_stream_url
 from output import generate_channels_json, write_m3u_playlist, write_stats_json
 from providers import (
     StalkerPortal, date_stamp, fetch_xtream, parse_provider_line, provider_label,
@@ -42,7 +44,7 @@ logging.getLogger('asyncio').setLevel(logging.CRITICAL)
 logger = logging.getLogger(__name__)
 
 # HTTP statuses that mean the stream/EPG is dead — a proxy cannot rescue them.
-_FATAL_HTTP_STATUSES = (404, 460, 502, 521)
+_FATAL_HTTP_STATUSES = tuple(sorted(FATAL_STATUSES))
 
 
 def _attr(value):
@@ -84,6 +86,7 @@ class M3UBuilder:
         self._die_dates = {}
 
         c = self.config['cache']
+        self.health = HealthStore(os.path.join(c['dir'], 'health.json'))
         self.cache = Cache(cache_dir=c['dir'], default_ttl=c['epg_ttl'])
         self.cache_enabled = c['enabled']
 
@@ -374,14 +377,8 @@ class M3UBuilder:
 
     def parse_url_headers(self, url: str):
         headers = {'User-Agent': 'Mozilla/5.0'}
-        clean_url = url
-        if '|' in url:
-            parts = url.split('|')
-            clean_url = parts[0]
-            for part in parts[1:]:
-                if '=' in part:
-                    k, v = part.split('=', 1)
-                    headers[k.strip()] = v.strip()
+        clean_url, pipe_headers = parse_stream_url(url)
+        headers.update(pipe_headers)
         return clean_url, headers
 
     def get_best_id_match(self, clean_name, orig_id):
@@ -444,8 +441,10 @@ class M3UBuilder:
     # CHANNEL PROCESSING (unchanged logic, no I/O)
     # -----------------------------------------------------------------------
 
-    def add_channel(self, extinf: str, url: str, raw_group: str, extra_tags: list):
-        raw_name = extinf.split(',')[-1].strip()
+    def add_channel(self, extinf: str, url: str, raw_group: str, extra_tags: list,
+                    headers=None):
+        comma = first_unquoted_comma(extinf)
+        raw_name = extinf[comma + 1:].strip() if comma >= 0 else ''
         # Skip channels whose name looks like a URL (garbage data from malformed sources)
         if re.match(r'^https?://', raw_name, re.IGNORECASE):
             return
@@ -469,6 +468,7 @@ class M3UBuilder:
                 'tvg_id': found_id,
                 'tvg_logo': found_logo,
                 'extra_tags': extra_tags,
+                'headers': dict(headers or {}),
                 **flags,
             }
 
@@ -521,27 +521,11 @@ class M3UBuilder:
                     except (json.JSONDecodeError, Exception):
                         pass
 
-                curr_extinf = ""
-                curr_grp = ""
-                extra_tags = []
-                for line in text.splitlines():
-                    line = line.strip()
-                    if line.startswith("#EXTINF"):
-                        curr_extinf = line
-                        m = RE_GROUP_TITLE.search(line)
-                        curr_grp = m.group(1) if m else ""
-                        extra_tags = []
-                    elif line.startswith("#EXTM3U"):
-                        m = RE_TVG_URL.search(line)
-                        if m:
-                            for e in m.group(1).split(','):
-                                if e.strip():
-                                    self.epg_urls.add(e.strip())
-                    elif line.startswith("#") and curr_extinf:
-                        extra_tags.append(line)
-                    elif not line.startswith("#") and line.startswith("http") and curr_extinf:
-                        self.add_channel(curr_extinf, line, curr_grp, extra_tags)
-                        curr_extinf = ""
+                entries, epg_urls = await asyncio.to_thread(parse_m3u, text)
+                self.epg_urls.update(epg_urls)
+                for entry in entries:
+                    self.add_channel(entry['extinf'], entry['url'], entry['group'],
+                                     entry['extra_tags'], entry['headers'])
 
             except (aiohttp.ClientError, asyncio.TimeoutError, Exception):
                 self.source_status[url] = False
@@ -807,6 +791,7 @@ class M3UBuilder:
         at least one segment exists (catches undead streams where
         playlists respond 200 but media segments return 404).
         """
+        data['_outcome'] = 'error'
         try:
             if use_proxy:
                 session = await self._get_proxy_session()
@@ -826,15 +811,18 @@ class M3UBuilder:
                         header = chunk.strip().lower()
                         if not (header.startswith(b'#extm3u') or header.startswith(b'#ext-x-')):
                             # Not HLS content (e.g. geo-block HTML, 403 page)
-                            if res.status in _FATAL_HTTP_STATUSES:
-                                return None, False  # Fatal
-                            return None, True  # Retry via proxy
+                            outcome = classify_status(res.status, body_valid=False)
+                            data['_outcome'] = outcome
+                            return None, outcome in ('blocked', 'error')
 
                         # Status-based filtering for HLS
                         if res.status in _FATAL_HTTP_STATUSES:
+                            data['_outcome'] = 'offline'
                             return None, False  # Fatal
                         if res.status != 200:
-                            return None, True  # Non-success (e.g. 403) → retry via proxy
+                            outcome = classify_status(res.status, body_valid=True)
+                            data['_outcome'] = outcome
+                            return None, outcome in ('blocked', 'error')
 
                         # Deep check: verify at least one segment exists
                         # Detects "undead" streams: playlist 200, segments 404
@@ -851,6 +839,7 @@ class M3UBuilder:
                                     seg_url = urljoin(base_url, stripped)
                                     ok = await self._deep_check_segment(session, seg_url, headers)
                                     if not ok:
+                                        data['_outcome'] = 'offline'
                                         return None, True
                                     break
                         elif has_variants:
@@ -865,23 +854,31 @@ class M3UBuilder:
                                 var_url = urljoin(base_url, stripped)
                                 ok = await self._deep_check_variant(session, var_url, headers, headers)
                                 if not ok:
+                                    data['_outcome'] = 'offline'
                                     return None, True
                                 break
                     except Exception:
                         pass  # Can't deep-check, assume valid
 
-                # Non-HLS URLs: fatal on 404/521, pass through everything else
-                elif res.status in _FATAL_HTTP_STATUSES:
-                    return None, False
+                # Non-HLS URLs: fatal on dead statuses, retry on blocked
+                elif res.status >= 400:
+                    outcome = classify_status(res.status, body_valid=True)
+                    data['_outcome'] = outcome
+                    return None, outcome == 'blocked'
 
+                data['_outcome'] = 'online'
                 return data, False  # Success
         except asyncio.TimeoutError:
+            data['_outcome'] = 'timeout'
             return None, False  # Timed out — proxy retry costs minutes, rarely rescues
         except _FATAL_CONNECTOR_ERRORS:
+            data['_outcome'] = 'error'
             return None, False  # DNS / connection refused: a proxy cannot fix it
         except aiohttp.ClientConnectorError:
+            data['_outcome'] = 'error'
             return None, False
         except Exception:
+            data['_outcome'] = 'error'
             return None, True  # Any other error, could be geo-block
 
     async def check_single_link(self, data, semaphore):
@@ -894,6 +891,9 @@ class M3UBuilder:
         """
         async with semaphore:
             clean_url, headers = self.parse_url_headers(data['url'])
+            channel_headers = data.get('headers')
+            if channel_headers:
+                headers.update(channel_headers)
 
             # 1) Try direct (fast path)
             result, retryable = await self._try_link_once(data, clean_url, headers, use_proxy=False)
@@ -901,6 +901,7 @@ class M3UBuilder:
                 # 2) Retry via proxy if failure could be geo-blocking
                 result, _ = await self._try_link_once(data, clean_url, headers, use_proxy=True)
 
+            self.health.record(data['url'], data.get('_outcome') or ('online' if result else 'error'))
             return result
 
     async def _try_fetch_epg_once(self, epg_url, semaphore, window_start, window_end, use_proxy=False):
@@ -955,7 +956,15 @@ class M3UBuilder:
 
                     # Decompress if gzipped
                     if epg_url.endswith('.gz') or res.headers.get('Content-Encoding') == 'gzip':
-                        xml_data = await asyncio.to_thread(gzip.decompress, content)
+                        def _decompress_epg(payload):
+                            try:
+                                return gzip.decompress(payload)
+                            except (OSError, EOFError):
+                                stripped = payload.lstrip()
+                                if stripped.startswith(b'<?xml') or stripped.startswith(b'<tv'):
+                                    return payload
+                                raise
+                        xml_data = await asyncio.to_thread(_decompress_epg, content)
                     else:
                         xml_data = content
 
@@ -1217,6 +1226,17 @@ class M3UBuilder:
 
             self.final_playlist = []
             for cname, links in grouped_channels.items():
+                if len(links) > 1:
+                    links = sorted(
+                        links,
+                        key=lambda l: self.health.rank(
+                            l['url'],
+                            has_referrer=bool((l.get('headers') or {}).get('Referer')),
+                            has_user_agent=bool((l.get('headers') or {}).get('User-Agent')),
+                        ),
+                        reverse=True,
+                    )
+                    grouped_channels[cname] = links
                 best_id = ""
                 for l in links:
                     pid = self.get_best_id_match(cname, l['tvg_id'])
@@ -1257,6 +1277,7 @@ class M3UBuilder:
             logger.info("Hoàn tất! Đã xử lý playlist thành công.")
         finally:
             await self.close()
+            self.health.save()
 
     def _write_trimmed_epg(self, window_start, window_end):
         """Build and write the trimmed EPG window (CPU-bound, run in a thread)."""

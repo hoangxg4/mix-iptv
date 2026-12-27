@@ -3,7 +3,7 @@ requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["main", "m3u_builder", "config", "cache", "epg", "output", "providers"]
+py-modules = ["main", "m3u_builder", "config", "cache", "epg", "output", "providers", "m3u_parse", "health"]
 
 [project]
 name = "mix-iptv"
