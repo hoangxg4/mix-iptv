@@ -928,8 +928,13 @@ class M3UBuilder:
                 session = await self._get_proxy_session()
             else:
                 session = await self._get_session()
+            req_timeout = (
+                max(self.stream_timeout, 6)
+                if use_proxy and is_hls_url
+                else self.stream_timeout
+            )
             async with session.get(clean_url, headers=headers,
-                                   timeout=aiohttp.ClientTimeout(total=self.stream_timeout),
+                                   timeout=aiohttp.ClientTimeout(total=req_timeout),
                                    allow_redirects=True) as res:
                 # Sample the response body once for every successful response.
                 # Many real streams hide behind .php / query-string URLs, so the

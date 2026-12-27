@@ -115,6 +115,37 @@ async def test_http_proxy_rescues_hls_timeout(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_hls_proxy_retry_uses_extended_timeout(tmp_path):
+    builder = _builder(tmp_path)
+    builder.proxy_http = 'http://127.0.0.1:8080'
+    seen = []
+
+    class DirectSession:
+        closed = False
+
+        def get(self, *args, **kwargs):
+            raise asyncio.TimeoutError()
+
+    class ProxySession:
+        closed = False
+
+        def get(self, *args, **kwargs):
+            seen.append(kwargs['timeout'].total)
+            return _HlsResponse()
+
+    builder._session = DirectSession()
+    builder._get_proxy_session = lambda: asyncio.sleep(
+        0, result=_ProxiedSession(ProxySession(), builder.proxy_url)
+    )
+    result = await builder.check_single_link(
+        {'url': 'https://example.invalid/vtv1/playlist.m3u8', 'name': 'VTV1'},
+        asyncio.Semaphore(4),
+    )
+    assert result is not None
+    assert seen == [6]
+
+
+@pytest.mark.asyncio
 async def test_http_proxy_url_in_socks5_field_uses_http_transport(tmp_path):
     builder = _builder(tmp_path)
     builder.proxy_socks5 = 'http://127.0.0.1:8080'
