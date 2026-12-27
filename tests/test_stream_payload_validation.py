@@ -124,11 +124,40 @@ async def test_source_die_requires_two_consecutive_failures(tmp_path):
         0, result='#EXTM3U\n#EXTINF:-1,VTV1\nhttps://x.test/vtv1.m3u8\n')
     builder.add_channel = lambda *a, **kw: None
     await builder.process_source(url, asyncio.Semaphore(1))
+    assert builder.source_status[url] is False
+    await builder.process_source(url, asyncio.Semaphore(1))
     assert builder.source_status[url] is True
 
     builder._fetch_source_once = lambda *a, **kw: asyncio.sleep(0, result=None)
     await builder.process_source(url, asyncio.Semaphore(1))
-    assert builder.source_status.get(url, True) is True
+    assert builder.source_status[url] is True
+    await builder.process_source(url, asyncio.Semaphore(1))
+    assert builder.source_status[url] is False
+
+
+@pytest.mark.asyncio
+async def test_existing_die_marker_survives_single_failure(tmp_path):
+    builder = _builder(tmp_path)
+    builder.cache_enabled = True
+    url = 'https://dead.test/list.m3u'
+    src = tmp_path / 'sources.txt'
+    src.write_text(f'{url} [DIE 2026-12-27]\n', encoding='utf-8')
+    urls, _ = builder._read_sources_file()
+    assert urls == [url]
+    builder._fetch_source_once = lambda *a, **kw: asyncio.sleep(0, result=None)
+    await builder.process_source(url, asyncio.Semaphore(1))
+    builder._write_sources_file(urls)
+    assert '[DIE 2026-12-27]' in src.read_text(encoding='utf-8')
+
+    builder._fetch_source_once = lambda *a, **kw: asyncio.sleep(
+        0, result='#EXTM3U\n#EXTINF:-1,VTV1\nhttps://x.test/vtv1.m3u8\n')
+    builder.add_channel = lambda *a, **kw: None
+    await builder.process_source(url, asyncio.Semaphore(1))
+    builder._write_sources_file(urls)
+    assert '[DIE 2026-12-27]' in src.read_text(encoding='utf-8')
+    await builder.process_source(url, asyncio.Semaphore(1))
+    builder._write_sources_file(urls)
+    assert src.read_text(encoding='utf-8') == f'{url}\n'
 
 
 @pytest.mark.asyncio

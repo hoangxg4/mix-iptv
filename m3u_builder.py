@@ -564,12 +564,21 @@ class M3UBuilder:
         count = int((rec or {}).get('count', 0)) + 1
         if self.cache_enabled:
             await self.cache.set(key, {'count': count}, ttl=7 * 86400)
+            await self.cache.delete('srcok:' + url)
         if count >= 2:
             self.source_status[url] = False
 
     async def _clear_source_failure(self, url):
+        key = 'srcok:' + url
+        rec = await self.cache.get(key) if self.cache_enabled else None
+        count = int((rec or {}).get('count', 0)) + 1
         if self.cache_enabled:
-            await self.cache.delete('srcfail:' + url)
+            await self.cache.set(key, {'count': count}, ttl=7 * 86400)
+        if count >= 2:
+            if self.cache_enabled:
+                await self.cache.delete('srcfail:' + url)
+                await self.cache.delete(key)
+            self.source_status[url] = True
 
     async def process_source(self, url, semaphore):
         """Fetch and parse a source M3U playlist asynchronously."""
@@ -593,7 +602,6 @@ class M3UBuilder:
                 await self._mark_source_failure(url)
                 return
             await self._clear_source_failure(url)
-            self.source_status[url] = True
 
             try:
                 if text.strip().startswith('{'):
@@ -726,6 +734,7 @@ class M3UBuilder:
     def _track_die(self, key, died_on, has_die):
         if has_die:
             self._die_dates.setdefault(key, died_on or date_stamp())
+            self.source_status[key] = False
 
     def _status_suffix(self, key):
         if self.source_status.get(key, True):
@@ -821,10 +830,10 @@ class M3UBuilder:
                     self._add_provider_channel(name, url, raw_group, tvg_id, logo)
                 if epg_url:
                     self.epg_urls.add(epg_url)
-                self.source_status[line] = True
+                await self._clear_source_failure(line)
                 logger.info("Provider %s: %d kênh live", label, len(rows))
             except Exception:
-                self.source_status[line] = False
+                await self._mark_source_failure(line)
                 logger.warning("Provider không khả dụng: %s", label)
 
     async def _deep_check_segment(self, session, seg_url, headers):
