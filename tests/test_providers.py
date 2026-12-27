@@ -237,5 +237,5 @@ async def test_process_provider_adds_channels_and_epg(provider_server, tmp_path)
     assert {'DEMO NEWS', 'DEMO SPORTS', 'STALKER NEWS'} <= names
     assert f'{base}/xmltv.php?username=demo&password=pass' in builder.epg_urls
     by_name = {item['name']: item for item in builder.unique_links.values()}
-    assert by_name['DEMO NEWS']['group'] == 'Tin Tức'
+    assert by_name['DEMO NEWS']['group'] == 'News'
     assert by_name['STALKER NEWS']['tvg_id'] == 'stalker.news'

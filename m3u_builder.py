@@ -321,6 +321,13 @@ class M3UBuilder:
             return 'Khác'
         return cleaned[:60].upper()
 
+    def _source_group(self, raw_group: str) -> str:
+        """Keep the source list's group-title verbatim (whitespace collapsed)."""
+        cleaned = ' '.join((raw_group or '').split())
+        if not cleaned or fold_text(cleaned) in GROUP_JUNK:
+            return 'Khác'
+        return cleaned[:120]
+
     def _topic_group(self, text: str):
         """Return the canonical topic group matching this text, or None."""
         flat = fold_text(text)
@@ -362,7 +369,7 @@ class M3UBuilder:
 
     def get_sort_key(self, channel):
         group = channel['group'].upper()
-        priority = GROUP_PRIORITY.get(group, GROUP_FALLBACK_PRIORITY)
+        group_order = fold_text(group)
         name = channel['name']
         # Vietnam Today always sorts last within its group
         if channel.get('_vietnam_today'):
@@ -373,7 +380,7 @@ class M3UBuilder:
         else:
             has_number = 1
         nat_key = [int(c) if c.isdigit() else c.lower() for c in RE_NAT_KEY.split(name)]
-        return (priority, group, has_number, nat_key)
+        return (group_order, group, has_number, nat_key)
 
     def parse_url_headers(self, url: str):
         headers = {'User-Agent': 'Mozilla/5.0'}
@@ -460,7 +467,10 @@ class M3UBuilder:
 
         if url not in self.unique_links:
             flags = {}
-            group = self.smart_grouping(raw_group, clean_name, flags)
+            if self.config.get('general', {}).get('canonical_grouping', False):
+                group = self.smart_grouping(raw_group, clean_name, flags)
+            else:
+                group = self._source_group(raw_group)
             self.unique_links[url] = {
                 'url': url,
                 'name': clean_name,
@@ -1216,7 +1226,7 @@ class M3UBuilder:
             )
 
             # Phase 4: Group channels and build final playlist
-            logger.info("Đang đồng bộ Metadata để gộp nhóm Multi-source...")
+            logger.info("Đang gộp kênh Multi-source...")
             grouped_channels = {}
             for ch in working_links:
                 cname = ch['name']

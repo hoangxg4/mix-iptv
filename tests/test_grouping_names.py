@@ -200,14 +200,14 @@ class TestChannelsJsonOrdering:
              'final_id': 'vtv2', 'final_logo': '', 'extra_tags': [], 'fallback_urls': []},
         ]
 
-    def test_groups_follow_priority_and_khac_is_last(self, tmp_path):
+    def test_groups_follow_alphabetical_order(self, tmp_path):
         import json
         from output import generate_channels_json
         out = tmp_path / 'channels.json'
         generate_channels_json(self._playlist(), str(out))
         data = json.loads(out.read_text(encoding='utf-8'))
         names = [g['name'] for g in data['groups']]
-        assert names == ['VTV', 'Quốc Tế', 'Khác']
+        assert names == ['Khác', 'Quốc Tế', 'VTV']
         assert [g['grid_number'] for g in data['groups']] == [1, 2, 3]
 
     def test_case_variants_merge_without_losing_channels(self, tmp_path):

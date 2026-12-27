@@ -30,6 +30,7 @@ DEFAULT_CONFIG = {
         'spam_keywords': [],
         'epg_trim_days': 7,
         'die_cleanup_days': 30,
+        'canonical_grouping': False,
     },
     'cache': {
         'enabled': True,

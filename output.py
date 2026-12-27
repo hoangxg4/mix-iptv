@@ -3,7 +3,7 @@ import json
 import os
 import re
 
-from config import GROUP_PRIORITY, GROUP_FALLBACK_PRIORITY, fold_text
+from config import fold_text
 from m3u_parse import parse_stream_url
 
 
@@ -32,10 +32,8 @@ def generate_channels_json(final_playlist, output_channels, logger=None):
         output_channels: Path to write channels.json.
         logger: Optional logger instance for info messages.
     """
-    # Channels now carry canonical group names (see M3UBuilder.smart_grouping).
-    # Keep a case-insensitive safety net, but never let a merge drop a group's
-    # channels — the previous implementation popped one dict entry into another
-    # and silently lost the list it landed on.
+    # Groups keep their source group-title (see M3UBuilder._source_group);
+    # merge only case variants and never drop a group's channels.
     by_key = {}
     for ch in final_playlist:
         name = (ch.get('group') or 'Khác').strip() or 'Khác'
@@ -46,7 +44,7 @@ def generate_channels_json(final_playlist, output_channels, logger=None):
 
     def group_sort(item):
         display_name = item[0]
-        return (GROUP_PRIORITY.get(display_name.upper(), GROUP_FALLBACK_PRIORITY), display_name)
+        return (fold_text(display_name), display_name)
 
     ordered_groups = sorted(by_key.values(), key=group_sort)
 

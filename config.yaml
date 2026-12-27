@@ -19,6 +19,8 @@ general:
   epg_trim_days: 7
   # Tự xoá link/nguồn đã gắn [DIE] sau N ngày (0 = tắt, giữ lại mãi).
   die_cleanup_days: 30
+  # false = giữ nguyên group-title gốc từ các list và sắp xếp nhóm A-Z.
+  canonical_grouping: false
   spam_keywords: []
 
 cache:
