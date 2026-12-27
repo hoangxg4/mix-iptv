@@ -4,3 +4,4 @@
 # Example:
 # https://example.com/epg.xml.gz
 https://free-epg.de/api/epg/de.xml.gz
+https://iptv2live.com/epg/epg.xml.gz

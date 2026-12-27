@@ -17,6 +17,7 @@ DEFAULT_CONFIG = {
     'general': {
         'source_file': 'sources.txt',
         'epg_source_file': 'epg_sources.txt',
+        'provider_file': 'providers.txt',
         'output_file': 'playlist.m3u',
         'output_epg': 'epg.xml.gz',
         'output_channels': 'channels.json',

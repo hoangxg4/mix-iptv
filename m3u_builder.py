@@ -26,6 +26,10 @@ from config import RE_INTL
 from config import RE_TVG_ID, RE_TVG_LOGO, RE_GROUP_TITLE, RE_TVG_URL, RE_NAT_KEY
 from epg import parse_xmltv_datetime, programme_in_window, dedup_programmes
 from output import generate_channels_json, write_m3u_playlist, write_stats_json
+from providers import (
+    StalkerPortal, fetch_xtream, parse_provider_line, provider_label,
+    stalker_stream_url, xtream_stream_url,
+)
 
 try:
     from aiohttp.resolver import AsyncResolver as _AsyncResolver
@@ -38,7 +42,11 @@ logging.getLogger('asyncio').setLevel(logging.CRITICAL)
 logger = logging.getLogger(__name__)
 
 # HTTP statuses that mean the stream/EPG is dead — a proxy cannot rescue them.
-_FATAL_HTTP_STATUSES = (404, 502, 521)
+_FATAL_HTTP_STATUSES = (404, 460, 502, 521)
+
+
+def _attr(value):
+    return str(value or '').replace('"', "'").replace('\n', ' ').strip()
 
 # Connection errors that a proxy retry cannot fix (DNS failure). Empty tuple on
 # aiohttp builds without ClientConnectorDNSError, in which case the generic
@@ -60,6 +68,7 @@ class M3UBuilder:
         g = self.config['general']
         self.source_file = g['source_file']
         self.epg_source_file = g.get('epg_source_file', 'epg_sources.txt')
+        self.provider_file = g.get('provider_file', 'providers.txt')
         self.output_file = g['output_file']
         self.output_epg = g['output_epg']
         self.output_channels = g.get('output_channels', 'channels.json')
@@ -594,6 +603,76 @@ class M3UBuilder:
                 )
                 self.add_channel(extinf, stream_url, raw_group, extra_tags=[])
 
+    def _add_provider_channel(self, name, url, raw_group, tvg_id='', logo=''):
+        if not name or not url.startswith(('http://', 'https://')):
+            return
+        extinf = (
+            f'#EXTINF:-1 tvg-id="{_attr(tvg_id)}" '
+            f'tvg-logo="{_attr(logo)}" '
+            f'group-title="{_attr(raw_group)}",{_attr(name)}'
+        )
+        self.add_channel(extinf, url, raw_group or '', [])
+
+    async def _fetch_provider(self, info, session):
+        """Fetch a provider catalogue; return (channel rows, optional EPG URL)."""
+        if info['kind'] == 'xtream':
+            cats, streams, epg_url = await fetch_xtream(session, info, timeout=self.timeout)
+            cat_names = {
+                str(c.get('category_id')): _attr(c.get('category_name'))
+                for c in cats if isinstance(c, dict)
+            }
+            rows = []
+            for ch in streams:
+                if not isinstance(ch, dict):
+                    continue
+                url = xtream_stream_url(info['base'], info['user'], info['password'], ch)
+                gid = str(ch.get('category_id') or '')
+                rows.append((
+                    _attr(ch.get('name')), url, cat_names.get(gid, gid),
+                    _attr(ch.get('epg_channel_id')), _attr(ch.get('stream_icon')),
+                ))
+            return rows, epg_url
+
+        portal = StalkerPortal(info['portal'], info['mac'], timeout=max(self.timeout, 20))
+        genres, channels = await portal.fetch_channels(session)
+        rows = []
+        for ch in channels:
+            if not isinstance(ch, dict):
+                continue
+            url = stalker_stream_url(ch, info['portal'])
+            gid = str(ch.get('tv_genre_id') or '')
+            rows.append((
+                _attr(ch.get('name')), url, genres.get(gid, gid),
+                _attr(ch.get('xmltv_id')), _attr(ch.get('logo')),
+            ))
+        return rows, None
+
+    async def process_provider(self, line, semaphore):
+        """Load channels from an Xtream Codes or Stalker Portal provider entry."""
+        info = parse_provider_line(line)
+        if info is None:
+            return
+        async with semaphore:
+            label = provider_label(info)
+            try:
+                try:
+                    rows, epg_url = await self._fetch_provider(info, await self._get_session())
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                    if not (self.proxy_enabled and self.proxy_socks5):
+                        raise
+                    logger.warning("%s lỗi trực tiếp (%s), thử qua proxy", label, type(exc).__name__)
+                    rows, epg_url = await self._fetch_provider(
+                        info, await self._get_proxy_session())
+                for name, url, raw_group, tvg_id, logo in rows:
+                    self._add_provider_channel(name, url, raw_group, tvg_id, logo)
+                if epg_url:
+                    self.epg_urls.add(epg_url)
+                self.source_status[line] = True
+                logger.info("Provider %s: %d kênh live", label, len(rows))
+            except Exception:
+                self.source_status[line] = False
+                logger.warning("Provider không khả dụng: %s", label)
+
     async def _deep_check_segment(self, session, seg_url, headers):
         """HEAD a segment URL — returns False if 404/502/521 (dead segment)."""
         try:
@@ -1015,6 +1094,17 @@ class M3UBuilder:
             # Phase 1: Fetch all sources concurrently
             source_sem = asyncio.Semaphore(10)
             source_tasks = [self.process_source(url, source_sem) for url in unique_urls]
+            provider_lines = []
+            if self.provider_file and os.path.exists(self.provider_file):
+                with open(self.provider_file, 'r', encoding='utf-8') as f:
+                    provider_lines = [ln.strip() for ln in f if ln.strip()]
+            provider_entries = {}
+            for ln in provider_lines:
+                info = parse_provider_line(ln)
+                if info is not None:
+                    provider_entries[ln] = info
+            source_tasks += [self.process_provider(ln, source_sem)
+                             for ln in provider_entries]
             await asyncio.gather(*source_tasks)
 
             # Update source status file
@@ -1022,6 +1112,14 @@ class M3UBuilder:
                 for url in unique_urls:
                     status_suffix = " [DIE]" if not self.source_status.get(url, True) else ""
                     f.write(f"{url}{status_suffix}\n")
+            if provider_lines and self.provider_file:
+                with open(self.provider_file, 'w', encoding='utf-8') as f:
+                    for ln in provider_lines:
+                        if ln in provider_entries:
+                            suffix = " [DIE]" if not self.source_status.get(ln, True) else ""
+                            f.write(f"{ln}{suffix}\n")
+                        else:
+                            f.write(f"{ln}\n")
 
             # Phase 2 + 3 run concurrently: the link check never touches the EPG
             # state and the EPG fetch never touches the stream list, so there is no
