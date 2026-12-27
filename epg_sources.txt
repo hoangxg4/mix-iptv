@@ -3,3 +3,4 @@
 # found in sources.txt. Lines starting with # or tagged [DIE] are ignored.
 # Example:
 # https://example.com/epg.xml.gz
+https://free-epg.de/api/epg/de.xml.gz
