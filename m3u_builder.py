@@ -45,6 +45,28 @@ logger = logging.getLogger(__name__)
 
 # HTTP statuses that mean the stream/EPG is dead — a proxy cannot rescue them.
 _FATAL_HTTP_STATUSES = tuple(sorted(FATAL_STATUSES))
+_HLS_CONTENT_TYPES = frozenset({
+    'application/vnd.apple.mpegurl', 'application/x-mpegurl',
+    'audio/mpegurl', 'audio/x-mpegurl',
+})
+
+
+def _classify_payload(content_type, chunk):
+    """Classify a response sample so HTML/JSON pages never pass as streams."""
+    ct = (content_type or '').split(';', 1)[0].strip().lower()
+    head = (chunk or b'').lstrip()[:512].lower()
+    if (ct.startswith('text/html') or ct == 'application/xhtml+xml'
+            or head.startswith(b'<!doctype html') or b'<html' in head[:128]
+            or b'<head' in head[:128]):
+        return 'html'
+    if ct in _HLS_CONTENT_TYPES or head.startswith(b'#extm3u') or head.startswith(b'#ext-x-'):
+        return 'hls'
+    if (ct in ('application/json', 'text/json') or ct.endswith('+json')
+            or head.startswith(b'{') or head.startswith(b'[')):
+        return 'json'
+    if ct == 'application/dash+xml' or b'<mpd' in head[:256]:
+        return 'dash'
+    return 'stream'
 
 
 def _attr(value):
@@ -486,59 +508,106 @@ class M3UBuilder:
     # ASYNC I/O OPERATIONS
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _looks_like_playlist(text):
+        """Reject HTML/empty/error bodies while keeping HTML pages with embedded M3U."""
+        if not text or not text.strip():
+            return False
+        lower = text.lower()
+        if '#extinf' in lower:
+            return True
+        head = text.lstrip()[:256].lower()
+        if head.startswith('<') or head.startswith('<!doctype'):
+            return False
+        if head.startswith('{'):
+            try:
+                data = json.loads(text)
+                return isinstance(data, dict) and bool(data.get('channels'))
+            except (ValueError, TypeError):
+                return False
+        return False
+
+    async def _fetch_source_once(self, clean_url, headers, use_proxy=False):
+        session = await self._get_proxy_session() if use_proxy else await self._get_session()
+        cache_key = self.cache.make_content_hash_key(clean_url)
+        if not use_proxy and self.cache_enabled:
+            cached = await self.cache.get(cache_key)
+            if cached is not None:
+                body = cached.get('body')
+                if isinstance(body, str) and self._looks_like_playlist(body):
+                    return body
+                await self.cache.delete(cache_key)
+
+        async with session.get(clean_url, headers=headers,
+                               timeout=aiohttp.ClientTimeout(total=self.timeout)) as res:
+            if res.status >= 400:
+                return None
+            if hasattr(res, 'read'):
+                raw = await res.read()
+                charset = getattr(res, 'charset', None) or 'utf-8'
+                try:
+                    text = raw.decode(charset, errors='replace')
+                except (LookupError, UnicodeError):
+                    text = raw.decode('utf-8', errors='replace')
+            else:
+                text = await res.text()
+            if not self._looks_like_playlist(text):
+                return None
+            if self.cache_enabled and not use_proxy:
+                source_ttl = self.config['cache'].get('source_ttl', 300)
+                await self.cache.set(cache_key, {'body': text}, ttl=source_ttl)
+            return text
+
+    async def _mark_source_failure(self, url):
+        key = 'srcfail:' + url
+        rec = await self.cache.get(key) if self.cache_enabled else None
+        count = int((rec or {}).get('count', 0)) + 1
+        if self.cache_enabled:
+            await self.cache.set(key, {'count': count}, ttl=7 * 86400)
+        if count >= 2:
+            self.source_status[url] = False
+
+    async def _clear_source_failure(self, url):
+        if self.cache_enabled:
+            await self.cache.delete('srcfail:' + url)
+
     async def process_source(self, url, semaphore):
         """Fetch and parse a source M3U playlist asynchronously."""
         async with semaphore:
             clean_url, headers = self.parse_url_headers(url)
+            text = None
             try:
-                session = await self._get_session()
-
-                # Check content-hash cache for source data
-                cache_key = self.cache.make_content_hash_key(clean_url)
-                cached_data = None
-                if self.cache_enabled:
-                    cached_data = await self.cache.get(cache_key)
-
-                text = None
-                if cached_data is not None:
-                    text = cached_data.get('body')
-                    self.source_status[url] = True
-                else:
-                    async with session.get(clean_url, headers=headers,
-                                           timeout=aiohttp.ClientTimeout(total=self.timeout)) as res:
-                        if res.status < 400:
-                            text = await res.text()
-                            self.source_status[url] = True
-                            if self.cache_enabled and text:
-                                source_ttl = self.config['cache'].get('source_ttl', 300)
-                                await self.cache.set(cache_key, {'body': text},
-                                                     ttl=source_ttl)
-                        else:
-                            self.source_status[url] = False
-
-                if text is None:
-                    self.source_status[url] = False
-                    return
-
-                # Auto-detect JSON source format (e.g. freem3u.xyz)
-                if text.strip().startswith('{'):
+                text = await self._fetch_source_once(clean_url, headers, use_proxy=False)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if self.proxy_enabled and self.proxy_socks5:
+                    logger.warning("Nguồn %s lỗi trực tiếp (%s), thử qua proxy",
+                                   url, type(exc).__name__)
                     try:
-                        import json
-                        data = json.loads(text)
-                        if isinstance(data, dict) and 'channels' in data:
-                            await self._process_json_source(data, url)
-                            return
-                    except (json.JSONDecodeError, Exception):
+                        text = await self._fetch_source_once(clean_url, headers, use_proxy=True)
+                    except Exception:
                         pass
+            except Exception:
+                pass
 
+            if text is None:
+                await self._mark_source_failure(url)
+                return
+            await self._clear_source_failure(url)
+            self.source_status[url] = True
+
+            try:
+                if text.strip().startswith('{'):
+                    data = json.loads(text)
+                    if isinstance(data, dict) and 'channels' in data:
+                        await self._process_json_source(data, url)
+                        return
                 entries, epg_urls = await asyncio.to_thread(parse_m3u, text)
                 self.epg_urls.update(epg_urls)
                 for entry in entries:
                     self.add_channel(entry['extinf'], entry['url'], entry['group'],
                                      entry['extra_tags'], entry['headers'])
-
-            except (aiohttp.ClientError, asyncio.TimeoutError, Exception):
-                self.source_status[url] = False
+            except Exception:
+                logger.exception("Lỗi parse nguồn %s", url)
 
     async def _process_json_source(self, data, url):
         """Parse a JSON source in freem3u.xyz format.
@@ -810,39 +879,54 @@ class M3UBuilder:
             async with session.get(clean_url, headers=headers,
                                    timeout=aiohttp.ClientTimeout(total=self.stream_timeout),
                                    allow_redirects=True) as res:
-                # For HLS URLs, validate content + (if 200) deep-check segments
-                if clean_url.lower().endswith('.m3u8'):
+                # Sample the response body once for every successful response.
+                # Many real streams hide behind .php / query-string URLs, so the
+                # URL extension alone cannot separate HLS from an HTML page.
+                chunk = b''
+                if res.status < 400 and hasattr(res, 'content'):
                     try:
                         chunk = await res.content.read(4096)
-                        text = chunk.decode('utf-8', errors='replace')
-                        lines = text.split('\n')
+                    except Exception:
+                        chunk = b''
+                ct = res.headers.get('Content-Type', '') if hasattr(res, 'headers') else ''
+                payload = _classify_payload(ct, chunk)
+                is_hls_url = urlparse(clean_url).path.lower().endswith('.m3u8')
 
-                        # Validate it's real HLS content (EXTM3U header)
-                        header = chunk.strip().lower()
-                        if not (header.startswith(b'#extm3u') or header.startswith(b'#ext-x-')):
-                            # Not HLS content (e.g. geo-block HTML, 403 page)
-                            outcome = classify_status(res.status, body_valid=False)
-                            data['_outcome'] = outcome
-                            return None, outcome in ('blocked', 'error')
+                # Web pages and JSON APIs must never count as playable links.
+                if res.status < 400 and payload in ('html', 'json'):
+                    data['_outcome'] = 'offline'
+                    return None, False
 
-                        # Status-based filtering for HLS
-                        if res.status in _FATAL_HTTP_STATUSES:
-                            data['_outcome'] = 'offline'
-                            return None, False  # Fatal
-                        if res.status != 200:
-                            outcome = classify_status(res.status, body_valid=True)
-                            data['_outcome'] = outcome
-                            return None, outcome in ('blocked', 'error')
+                # For HLS URLs (or HLS content served from a query-string URL),
+                # validate the manifest and deep-check at least one segment.
+                if is_hls_url or payload == 'hls':
+                    text = chunk.decode('utf-8', errors='replace')
+                    lines = text.split('\n')
 
-                        # Deep check: verify at least one segment exists
-                        # Detects "undead" streams: playlist 200, segments 404
-                        # (VTV1 AUDIO: chunklist.m3u8 200, but segments 404)
+                    # Validate it's real HLS content (EXTM3U header)
+                    header = chunk.strip().lower()
+                    if not (header.startswith(b'#extm3u') or header.startswith(b'#ext-x-')):
+                        outcome = classify_status(res.status, body_valid=False)
+                        data['_outcome'] = outcome
+                        return None, outcome in ('blocked', 'error')
+
+                    # Status-based filtering for HLS
+                    if res.status in _FATAL_HTTP_STATUSES:
+                        data['_outcome'] = 'offline'
+                        return None, False  # Fatal
+                    if res.status != 200:
+                        outcome = classify_status(res.status, body_valid=True)
+                        data['_outcome'] = outcome
+                        return None, outcome in ('blocked', 'error')
+
+                    # Deep check: verify at least one segment exists
+                    # Detects "undead" streams: playlist 200, segments 404
+                    try:
                         has_segments = any(l.strip().lower().startswith('#extinf') for l in lines)
                         has_variants = any('#ext-x-stream-inf' in l.lower() for l in lines)
                         base_url = str(res.url)
 
                         if has_segments:
-                            # Variant playlist: HEAD first segment
                             for line in lines:
                                 stripped = line.strip()
                                 if stripped and not stripped.startswith('#'):
@@ -853,14 +937,12 @@ class M3UBuilder:
                                         return None, True
                                     break
                         elif has_variants:
-                            # Master playlist: follow first variant, then HEAD its segment
                             for line in lines:
                                 stripped = line.strip()
-                                # Skip comments, attribute lines (URI="..."), non-URL lines
                                 if not stripped or stripped.startswith('#'):
                                     continue
                                 if '=' in stripped:
-                                    continue  # Attribute line, not a bare URL
+                                    continue
                                 var_url = urljoin(base_url, stripped)
                                 ok = await self._deep_check_variant(session, var_url, headers, headers)
                                 if not ok:

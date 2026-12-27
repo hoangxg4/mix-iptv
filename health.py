@@ -9,6 +9,7 @@ retired = consecutive failures >= 10 and score < 5.
 import json
 import os
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 ALPHA = 0.3
 NEW_SCORE = 50.0
@@ -159,8 +160,9 @@ class HealthStore:
         elif score < 40:
             health_pts -= 10.0
         latency_pts = max(0.0, 8.0 - (latency_ms or 0) / 500.0)
-        penalty = (2.0 if has_referrer else 0.0) + (1.0 if has_user_agent else 0.0)
-        return quality_pts + health_pts + latency_pts + trust * 12.0 - penalty
+        path = urlparse(url).path.lower()
+        stream_pts = 10.0 if path.endswith(('.m3u8', '.mpd', '.ts', '.smil')) else 0.0
+        return quality_pts + health_pts + latency_pts + trust * 12.0 + stream_pts
 
     def sorted_urls(self, urls, **kwargs):
         """Return URLs sorted by descending health rank (stable for ties)."""

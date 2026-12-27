@@ -6,16 +6,16 @@ https://raw.githubusercontent.com/Hannstcott/SunshineTr/refs/heads/main/sunshine
 https://263.org.vn/coban66 [DIE 2026-12-27]
 https://vietngatv.short.gy/vietngatv
 https://hanoiiptv.short.gy/HaNoiIPTV
-https://bit.ly/quidntv [DIE 2026-12-27]
+https://bit.ly/quidntv
 https://github.com/giangnam0201/All-In-One-IPTV/raw/refs/heads/main/channels.m3u
-https://livesport.io.vn/easport [DIE 2026-12-27]
+https://livesport.io.vn/easport
 https://tinyurl.com/deki2610 [DIE 2026-12-27]
 https://raw.githubusercontent.com/hoiquanclick/hoiquan/refs/heads/main/free.m3u
 https://raw.githubusercontent.com/hoiquanclick/hoiquan/refs/heads/main/vip.m3u
 https://raw.githubusercontent.com/tathiquynh1971-oss/vietiptv.live/refs/heads/main/vietiptv.live [DIE 2026-12-27]
 https://gist.githubusercontent.com/vietlubu/692041ad78298d5492e8e8da888135d3/raw/3ecad1956e57080acbc97a0262bb3db9cdfd3c2d/IPTV-FPT.m3u
 https://raw.githubusercontent.com/hayatiptv/iptv/refs/heads/master/Radyo.m3u
-https://github.com/hayatiptv/iptv/raw/refs/heads/master/RadyoSeytan.m3u [DIE 2026-12-27]
+https://github.com/hayatiptv/iptv/raw/refs/heads/master/RadyoSeytan.m3u
 http://vinh.cf/radio [DIE 2026-12-27]
 https://github.com/vietng228/ximaotv/raw/refs/heads/main/vietxiaomi.m3u
 https://github.com/vietng228/m3u/raw/refs/heads/main/Japan.m3u [DIE 2026-12-27]
