@@ -1,0 +1,7 @@
+# Xtream Codes providers — one entry per line.
+# Lines starting with # or tagged [DIE] are ignored.
+# Format: xtream://USER:PASSWORD@HOST[:PORT][/base]
+#         xtreams://USER:PASSWORD@HOST[:PORT][/base]  (https)
+#         https://HOST/player_api.php?username=USER&password=PASS
+# Example:
+# xtream://username:password@example.com

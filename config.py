@@ -16,8 +16,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONFIG = {
     'general': {
         'source_file': 'sources.txt',
+        'xtream_source_file': 'xtream_sources.txt',
+        'stalker_source_file': 'stalker_sources.txt',
         'epg_source_file': 'epg_sources.txt',
-        'provider_file': 'providers.txt',
         'output_file': 'playlist.m3u',
         'output_epg': 'epg.xml.gz',
         'output_channels': 'channels.json',

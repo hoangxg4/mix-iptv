@@ -67,8 +67,9 @@ class M3UBuilder:
         self.config = config or load_config()
         g = self.config['general']
         self.source_file = g['source_file']
+        self.xtream_source_file = g.get('xtream_source_file', 'xtream_sources.txt')
+        self.stalker_source_file = g.get('stalker_source_file', 'stalker_sources.txt')
         self.epg_source_file = g.get('epg_source_file', 'epg_sources.txt')
-        self.provider_file = g.get('provider_file', 'providers.txt')
         self.output_file = g['output_file']
         self.output_epg = g['output_epg']
         self.output_channels = g.get('output_channels', 'channels.json')
@@ -647,6 +648,36 @@ class M3UBuilder:
             ))
         return rows, None
 
+    def _read_provider_entries(self, path, expected):
+        """Read a dedicated Xtream/Stalker source file, keeping its comments."""
+        if not path or not os.path.exists(path):
+            return [], {}
+        with open(path, 'r', encoding='utf-8') as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        entries = {}
+        for ln in lines:
+            if '[DIE]' in ln or ln.startswith('#'):
+                continue
+            info = parse_provider_line(ln, expected)
+            if info is not None:
+                entries[ln] = info
+            else:
+                other = parse_provider_line(ln)
+                if other is not None:
+                    logger.warning("Bỏ qua %s trong %s (cần %s)", provider_label(other), path, expected)
+        return lines, entries
+
+    def _write_provider_entries(self, path, lines, entries):
+        if not path or not lines:
+            return
+        with open(path, 'w', encoding='utf-8') as f:
+            for ln in lines:
+                if ln in entries:
+                    suffix = " [DIE]" if not self.source_status.get(ln, True) else ""
+                    f.write(f"{ln}{suffix}\n")
+                else:
+                    f.write(f"{ln}\n")
+
     async def process_provider(self, line, semaphore):
         """Load channels from an Xtream Codes or Stalker Portal provider entry."""
         info = parse_provider_line(line)
@@ -1078,7 +1109,7 @@ class M3UBuilder:
             return
 
         try:
-            logger.info("Đang xử lý và dọn dẹp các liên kết trong sources.txt...")
+            logger.info("Đang xử lý và dọn dẹp các liên kết trong sources.txt, xtream_sources.txt, stalker_sources.txt...")
             with open(self.source_file, 'r', encoding='utf-8') as f:
                 lines = f.readlines()
 
@@ -1094,17 +1125,13 @@ class M3UBuilder:
             # Phase 1: Fetch all sources concurrently
             source_sem = asyncio.Semaphore(10)
             source_tasks = [self.process_source(url, source_sem) for url in unique_urls]
-            provider_lines = []
-            if self.provider_file and os.path.exists(self.provider_file):
-                with open(self.provider_file, 'r', encoding='utf-8') as f:
-                    provider_lines = [ln.strip() for ln in f if ln.strip()]
-            provider_entries = {}
-            for ln in provider_lines:
-                info = parse_provider_line(ln)
-                if info is not None:
-                    provider_entries[ln] = info
-            source_tasks += [self.process_provider(ln, source_sem)
-                             for ln in provider_entries]
+            provider_files = []
+            for path, kind in ((self.xtream_source_file, 'xtream'),
+                               (self.stalker_source_file, 'stalker')):
+                lines, entries = self._read_provider_entries(path, kind)
+                if lines:
+                    provider_files.append((path, lines, entries))
+                source_tasks += [self.process_provider(ln, source_sem) for ln in entries]
             await asyncio.gather(*source_tasks)
 
             # Update source status file
@@ -1112,14 +1139,8 @@ class M3UBuilder:
                 for url in unique_urls:
                     status_suffix = " [DIE]" if not self.source_status.get(url, True) else ""
                     f.write(f"{url}{status_suffix}\n")
-            if provider_lines and self.provider_file:
-                with open(self.provider_file, 'w', encoding='utf-8') as f:
-                    for ln in provider_lines:
-                        if ln in provider_entries:
-                            suffix = " [DIE]" if not self.source_status.get(ln, True) else ""
-                            f.write(f"{ln}{suffix}\n")
-                        else:
-                            f.write(f"{ln}\n")
+            for path, lines, entries in provider_files:
+                self._write_provider_entries(path, lines, entries)
 
             # Phase 2 + 3 run concurrently: the link check never touches the EPG
             # state and the EPG fetch never touches the stream list, so there is no

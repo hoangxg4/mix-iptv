@@ -24,8 +24,11 @@ TOKEN_TTL = 240
 MAC_RE = re.compile(r'^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$')
 
 
-def parse_provider_line(line):
+def parse_provider_line(line, expected=None):
     """Parse a provider entry into a dict, or return None for ordinary URLs.
+
+    ``expected`` ('xtream' or 'stalker') restricts the accepted kind so each
+    dedicated source file only contains entries of its own type.
 
     Supported forms:
       xtream://USER:PASSWORD@HOST[:PORT][/base]   (http)
@@ -38,6 +41,13 @@ def parse_provider_line(line):
     raw = (line or '').strip().replace('[DIE]', '').strip()
     if not raw or raw.startswith('#'):
         return None
+    info = _parse_provider_entry(raw)
+    if info is not None and expected and info['kind'] != expected:
+        return None
+    return info
+
+
+def _parse_provider_entry(raw):
     if '|' in raw and raw.lower().startswith(('http://', 'https://')):
         base, _, tail = raw.partition('|')
         opts = dict(

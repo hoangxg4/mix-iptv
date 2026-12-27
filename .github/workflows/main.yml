@@ -10,7 +10,8 @@ on:
   push:
     paths:
       - 'sources.txt' # Tự động kích hoạt chạy khi bạn cập nhật danh sách link nguồn
-      - 'providers.txt' # Tự động chạy khi cập nhật Xtream / Stalker provider
+      - 'xtream_sources.txt' # Tự động chạy khi cập nhật Xtream provider
+      - 'stalker_sources.txt' # Tự động chạy khi cập nhật Stalker provider
 
 # Cơ chế chống xung đột: Nếu có job mới kích hoạt, job cũ đang chạy sẽ tự động bị hủy
 concurrency:
@@ -60,7 +61,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add sources.txt providers.txt docs/stats.json
+          git add sources.txt xtream_sources.txt stalker_sources.txt docs/stats.json
           git diff --staged --quiet || git commit -m "🤖 Auto-update source status & stats [skip ci]"
           git push
 

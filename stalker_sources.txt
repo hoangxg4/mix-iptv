@@ -1,0 +1,8 @@
+# Stalker / Ministra Portal providers — one entry per line.
+# Lines starting with # or tagged [DIE] are ignored.
+# Format: stalker://MAC@HOST[:PORT][/c]
+#         stalkers://MAC@HOST[:PORT][/c]  (https)
+#         http(s)://HOST[/c]|MAC=XX:XX:XX:XX:XX:XX
+# Public test portals from https://iptv2live.com/free-stalker-portal-codes/
+stalker://00:1A:79:00:13:08@7le.pro/c
+http://dinomultiservice.online:80/c|MAC=00:1A:79:AE:6A:F7

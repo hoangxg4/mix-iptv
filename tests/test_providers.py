@@ -52,6 +52,44 @@ def test_parse_provider_line_rejects_non_providers(line):
     assert parse_provider_line(line) is None
 
 
+@pytest.mark.parametrize('line,kind', [
+    ('xtream://alice:secret@example.com', 'xtream'),
+    ('stalker://00:1A:79:00:13:08@7le.pro/c', 'stalker'),
+    ('http://example.com/c|MAC=00:1A:79:AE:6A:F7', 'stalker'),
+])
+def test_parse_provider_line_expected_kind(line, kind):
+    assert parse_provider_line(line, kind)['kind'] == kind
+    assert parse_provider_line(line, 'stalker' if kind == 'xtream' else 'xtream') is None
+
+
+def test_split_provider_files_keep_comments_and_filter_kind(tmp_path):
+    xtream = tmp_path / 'xtream_sources.txt'
+    stalker = tmp_path / 'stalker_sources.txt'
+    xtream.write_text('# xtream list\nxtream://u:p@x.test\nstalker://00:1A:79:00:13:08@y.test/c\n',
+                      encoding='utf-8')
+    stalker.write_text('# stalker list\nstalker://00:1A:79:00:13:08@y.test/c [DIE]\n',
+                       encoding='utf-8')
+    cfg = m3u_builder.load_config()
+    cfg['general'].update({
+        'xtream_source_file': str(xtream),
+        'stalker_source_file': str(stalker),
+        'source_file': str(tmp_path / 'sources.txt'),
+    })
+    cfg['cache']['enabled'] = False
+    cfg['proxy']['enabled'] = False
+    builder = m3u_builder.M3UBuilder(cfg)
+    xlines, xentries = builder._read_provider_entries(str(xtream), 'xtream')
+    slines, sentries = builder._read_provider_entries(str(stalker), 'stalker')
+    assert list(xentries) == ['xtream://u:p@x.test']
+    assert sentries == {}
+    builder.source_status['stalker://00:1A:79:00:13:08@y.test/c [DIE]'] = False
+    builder._write_provider_entries(str(stalker), slines, sentries)
+    assert stalker.read_text(encoding='utf-8') == (
+        '# stalker list\nstalker://00:1A:79:00:13:08@y.test/c [DIE]\n'
+    )
+    assert xtream.read_text(encoding='utf-8').startswith('# xtream list\n')
+
+
 def test_stream_url_helpers():
     base, user, password = 'http://x.test', 'u', 'p@ss'
     row = {'stream_id': 42, 'stream_type': 'm3u8'}
@@ -177,7 +215,8 @@ async def test_process_provider_adds_channels_and_epg(provider_server, tmp_path)
     cfg = m3u_builder.load_config()
     cfg['general'].update({
         'source_file': str(tmp_path / 'sources.txt'),
-        'provider_file': str(tmp_path / 'providers.txt'),
+        'xtream_source_file': str(tmp_path / 'xtream_sources.txt'),
+        'stalker_source_file': str(tmp_path / 'stalker_sources.txt'),
         'output_file': str(tmp_path / 'playlist.m3u'),
         'output_epg': str(tmp_path / 'epg.xml.gz'),
         'output_channels': str(tmp_path / 'channels.json'),

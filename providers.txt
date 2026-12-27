@@ -1,9 +1,0 @@
-# Xtream Codes / Stalker Portal providers — one entry per line.
-# Lines starting with # or tagged [DIE] are ignored.
-# Xtream:  xtream://USER:PASSWORD@HOST[:PORT][/base]
-#          https://HOST/player_api.php?username=USER&password=PASS
-# Stalker: stalker://MAC@HOST[:PORT][/c]
-#          http(s)://HOST[/c]|MAC=XX:XX:XX:XX:XX:XX
-# Public test portals from https://iptv2live.com/free-stalker-portal-codes/
-stalker://00:1A:79:00:13:08@7le.pro/c
-http://dinomultiservice.online:80/c|MAC=00:1A:79:AE:6A:F7
