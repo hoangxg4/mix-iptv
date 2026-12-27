@@ -55,8 +55,9 @@ jobs:
       # Test + chạy gộp trong một step để bớt 1 lần khởi tạo runner shell
       - name: Run tests and build playlist
         env:
-          # Proxy SOCKS5 (không commit credential vào repo)
+          # Proxy SOCKS5 / HTTP (không commit credential vào repo)
           SOCKS5_URL: ${{ secrets.SOCKS5_URL }}
+          HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
         run: |
           ulimit -n 8192
           pytest -q

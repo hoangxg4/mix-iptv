@@ -41,6 +41,7 @@ DEFAULT_CONFIG = {
     'proxy': {
         'enabled': True,
         'socks5': '',
+        'http': '',
     },
 }
 
@@ -51,7 +52,7 @@ _ENV_VAR_RE = re.compile(r'\$\{([A-Za-z0-9_]+)\}')
 def _expand_env(value):
     """Expand ${VAR} placeholders from the environment (unset -> empty string).
 
-    Keeps credentials such as the SOCKS5 proxy URL out of the repository while
+    Keeps credentials such as the SOCKS5/HTTP proxy URL out of the repository while
     still allowing config.yaml to reference them.
     """
     if isinstance(value, str):

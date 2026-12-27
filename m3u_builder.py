@@ -84,6 +84,31 @@ _FATAL_CONNECTOR_ERRORS = tuple(
 # M3U Builder
 # ---------------------------------------------------------------------------
 
+class _ProxiedSession:
+    def __init__(self, session, proxy_url):
+        self._session = session
+        self._proxy_url = proxy_url
+
+    @property
+    def closed(self):
+        return self._session.closed
+
+    @property
+    def connector(self):
+        return self._session.connector
+
+    def get(self, *args, **kwargs):
+        kwargs.setdefault('proxy', self._proxy_url)
+        return self._session.get(*args, **kwargs)
+
+    def head(self, *args, **kwargs):
+        kwargs.setdefault('proxy', self._proxy_url)
+        return self._session.head(*args, **kwargs)
+
+    async def close(self):
+        await self._session.close()
+
+
 class M3UBuilder:
     """Builds merged M3U playlist from multiple sources with EPG mapping."""
 
@@ -115,6 +140,7 @@ class M3UBuilder:
         p = self.config.get('proxy', {})
         self.proxy_enabled = p.get('enabled', False)
         self.proxy_socks5 = p.get('socks5', '')
+        self.proxy_http = p.get('http', '') or p.get('http_proxy', '')
         self._proxy_session = None
         self._epg_fatal = set()
         self._epg_parse_sem = None
@@ -131,6 +157,10 @@ class M3UBuilder:
 
         # Async HTTP session (initialized in async context)
         self._session = None
+
+    @property
+    def proxy_url(self):
+        return self.proxy_socks5 or self.proxy_http
 
     def _connector_kwargs(self):
         """Shared TCPConnector kwargs: async DNS + pool sized for max_workers.
@@ -167,22 +197,34 @@ class M3UBuilder:
         return self._session
 
     async def _get_proxy_session(self):
-        """Get or create an aiohttp session routed through the SOCKS5 proxy.
+        """Get or create a session routed through the configured SOCKS5 or HTTP proxy.
 
         Used for link checking geo-blocked streams. Falls back to direct
         connection if proxy is not configured or fails.
         """
-        if not self.proxy_enabled or not self.proxy_socks5:
+        if not self.proxy_enabled or not self.proxy_url:
             return await self._get_session()
         if self._proxy_session is None or self._proxy_session.closed:
             try:
-                connector = ProxyConnector.from_url(self.proxy_socks5, **self._connector_kwargs())
                 timeout = aiohttp.ClientTimeout(total=self.stream_timeout)
-                self._proxy_session = aiohttp.ClientSession(
-                    connector=connector,
-                    timeout=timeout,
-                    headers={'User-Agent': 'Mozilla/5.0'},
-                )
+                headers = {'User-Agent': 'Mozilla/5.0'}
+                if urlparse(self.proxy_url).scheme.lower() == 'http':
+                    connector = aiohttp.TCPConnector(**self._connector_kwargs())
+                    session = aiohttp.ClientSession(
+                        connector=connector,
+                        timeout=timeout,
+                        headers=headers,
+                    )
+                    self._proxy_session = _ProxiedSession(session, self.proxy_url)
+                else:
+                    connector = ProxyConnector.from_url(
+                        self.proxy_url, **self._connector_kwargs()
+                    )
+                    self._proxy_session = aiohttp.ClientSession(
+                        connector=connector,
+                        timeout=timeout,
+                        headers=headers,
+                    )
             except Exception:
                 logger.warning("Failed to create proxy session, falling back to direct")
                 return await self._get_session()
@@ -588,7 +630,7 @@ class M3UBuilder:
             try:
                 text = await self._fetch_source_once(clean_url, headers, use_proxy=False)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                if self.proxy_enabled and self.proxy_socks5:
+                if self.proxy_enabled and self.proxy_url:
                     logger.warning("Nguồn %s lỗi trực tiếp (%s), thử qua proxy",
                                    url, type(exc).__name__)
                     try:
@@ -821,7 +863,7 @@ class M3UBuilder:
                 try:
                     rows, epg_url = await self._fetch_provider(info, await self._get_session())
                 except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-                    if not (self.proxy_enabled and self.proxy_socks5):
+                    if not (self.proxy_enabled and self.proxy_url):
                         raise
                     logger.warning("%s lỗi trực tiếp (%s), thử qua proxy", label, type(exc).__name__)
                     rows, epg_url = await self._fetch_provider(
@@ -998,7 +1040,7 @@ class M3UBuilder:
 
             # 1) Try direct (fast path)
             result, retryable = await self._try_link_once(data, clean_url, headers, use_proxy=False)
-            if result is None and retryable and self.proxy_enabled and self.proxy_socks5:
+            if result is None and retryable and self.proxy_enabled and self.proxy_url:
                 # 2) Retry via proxy if failure could be geo-blocking
                 result, _ = await self._try_link_once(data, clean_url, headers, use_proxy=True)
 
@@ -1097,7 +1139,7 @@ class M3UBuilder:
             return None
 
         # 2) Retry via proxy if configured
-        if self.proxy_enabled and self.proxy_socks5:
+        if self.proxy_enabled and self.proxy_url:
             result = await self._try_fetch_epg_once(epg_url, semaphore, window_start, window_end, use_proxy=True)
             return result
 

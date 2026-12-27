@@ -33,3 +33,5 @@ proxy:
   enabled: true
   # Set via the SOCKS5_URL repository secret — never commit credentials.
   socks5: ${SOCKS5_URL}
+  # HTTP/HTTPS proxy (http://[user:pass@]host:port); empty = disabled.
+  http: ${HTTP_PROXY}
