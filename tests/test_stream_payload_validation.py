@@ -180,6 +180,30 @@ async def test_fetch_source_once_keeps_html_with_embedded_m3u(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('url,retryable', [
+    ('https://vtvgolive-sctvdrm.vtvdigital.vn/manifest/vtv1/playlist-pre_1080p.m3u8', True),
+    ('https://x.test/live?name=vtv1', False),
+])
+async def test_hls_timeout_retries_via_proxy(tmp_path, url, retryable):
+    builder = _builder(tmp_path)
+    builder.proxy_enabled = True
+    builder.proxy_socks5 = 'socks5://127.0.0.1:1080'
+
+    class _TimeoutSession:
+        def get(self, *args, **kwargs):
+            raise asyncio.TimeoutError()
+
+    builder._get_session = lambda: asyncio.sleep(0, result=_TimeoutSession())
+    ok = _fake_session(200, 'application/vnd.apple.mpegurl',
+                       b'#EXTM3U\n#EXTINF:4,\nseg1.ts\n')
+    builder._get_proxy_session = lambda: asyncio.sleep(0, result=ok)
+    data = {'url': url}
+    result, should_retry = await builder._try_link_once(data, url, {}, use_proxy=False)
+    assert should_retry is retryable
+    assert data['_outcome'] == 'timeout'
+
+
+@pytest.mark.asyncio
 async def test_fetch_source_once_handles_non_utf8_playlist(tmp_path):
     builder = _builder(tmp_path)
     body = b'#EXTINF:-1,K\xe8n h\xf3a\nhttps://x.test/vtv1.m3u8\n'

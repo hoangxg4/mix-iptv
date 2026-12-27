@@ -259,7 +259,7 @@ async def test_fatal_status_is_dropped_without_proxy_retry(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_timeout_does_not_trigger_proxy_retry(tmp_path, monkeypatch):
+async def test_non_hls_timeout_does_not_trigger_proxy_retry(tmp_path, monkeypatch):
     builder = _builder(tmp_path)
     builder.proxy_enabled = True
     builder.proxy_socks5 = 'socks5://127.0.0.1:1080'
@@ -279,7 +279,7 @@ async def test_timeout_does_not_trigger_proxy_retry(tmp_path, monkeypatch):
 
     monkeypatch.setattr(builder, '_get_proxy_session', proxy_session)
     result = await builder.check_single_link(
-        {'url': 'http://example.invalid/stream.m3u8', 'name': 'T'},
+        {'url': 'http://example.invalid/stream.php?id=1', 'name': 'T'},
         asyncio.Semaphore(4),
     )
     assert result is None

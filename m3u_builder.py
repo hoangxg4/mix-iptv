@@ -880,6 +880,7 @@ class M3UBuilder:
         playlists respond 200 but media segments return 404).
         """
         data['_outcome'] = 'error'
+        is_hls_url = urlparse(clean_url).path.lower().endswith('.m3u8')
         try:
             if use_proxy:
                 session = await self._get_proxy_session()
@@ -899,7 +900,6 @@ class M3UBuilder:
                         chunk = b''
                 ct = res.headers.get('Content-Type', '') if hasattr(res, 'headers') else ''
                 payload = _classify_payload(ct, chunk)
-                is_hls_url = urlparse(clean_url).path.lower().endswith('.m3u8')
 
                 # Web pages and JSON APIs must never count as playable links.
                 if res.status < 400 and payload in ('html', 'json'):
@@ -971,7 +971,7 @@ class M3UBuilder:
                 return data, False  # Success
         except asyncio.TimeoutError:
             data['_outcome'] = 'timeout'
-            return None, False  # Timed out — proxy retry costs minutes, rarely rescues
+            return None, is_hls_url  # HLS may be slow/geo-fenced; proxy can rescue
         except _FATAL_CONNECTOR_ERRORS:
             data['_outcome'] = 'error'
             return None, False  # DNS / connection refused: a proxy cannot fix it
