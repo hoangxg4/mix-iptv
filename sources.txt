@@ -5,7 +5,7 @@ https://raw.githubusercontent.com/vuminhthanh12/vuminhthanh12/refs/heads/main/vm
 https://raw.githubusercontent.com/Hannstcott/SunshineTr/refs/heads/main/sunshinetv.m3u
 https://263.org.vn/coban66 [DIE 2026-12-27]
 https://vietngatv.short.gy/vietngatv
-https://hanoiiptv.short.gy/HaNoiIPTV [DIE 2026-12-27]
+https://hanoiiptv.short.gy/HaNoiIPTV
 https://bit.ly/quidntv [DIE 2026-12-27]
 https://github.com/giangnam0201/All-In-One-IPTV/raw/refs/heads/main/channels.m3u
 https://livesport.io.vn/easport [DIE 2026-12-27]
@@ -20,12 +20,12 @@ http://vinh.cf/radio [DIE 2026-12-27]
 https://github.com/vietng228/ximaotv/raw/refs/heads/main/vietxiaomi.m3u
 https://github.com/vietng228/m3u/raw/refs/heads/main/Japan.m3u [DIE 2026-12-27]
 https://github.com/vietng228/m3u/raw/refs/heads/main/m3u.m3u
-https://github.com/vietng228/m3u/raw/refs/heads/main/new.m3u [DIE 2026-12-27]
+https://github.com/vietng228/m3u/raw/refs/heads/main/new.m3u
 https://github.com/lockerzlong/androidtv_ltl/raw/refs/heads/playlists/all.m3u [DIE 2026-12-27]
 https://github.com/thangmath/thangmath.github.io/raw/refs/heads/_/tv [DIE 2026-12-27]
 https://github.com/thangmath/thangmath.github.io/raw/refs/heads/_/tv2 [DIE 2026-12-27]
 https://github.com/thung65/Iptv-vietnam/raw/refs/heads/main/tvvn
-https://github.com/evafourbasri-afk/streamedsu-autoscraper/raw/refs/heads/main/Branch/all.m3u [DIE 2026-12-27]
+https://github.com/evafourbasri-afk/streamedsu-autoscraper/raw/refs/heads/main/Branch/all.m3u
 https://freem3u.xyz/api/channels/x_1.0.1/app.json|User-Agent=okhttp/4.12.0
 https://raw.githubusercontent.com/ngvhiem/IPTV/refs/heads/main/IPTV.m3u
 https://raw.githubusercontent.com/ngvhiem/IPTV/refs/heads/main/IPTV-FPT.m3u
@@ -34,9 +34,9 @@ https://github.com/leeshin5757/cloudstream-plugin-vn/raw/refs/heads/main/public/
 https://github.com/blvbatman/iptv/raw/refs/heads/main/iptv.m3u [DIE 2026-12-27]
 https://github.com/zaltvvn/live/raw/refs/heads/main/DAKLAKIPTV_BASIC
 https://sm-vn.vercel.app/api/tructiep [DIE 2026-12-27]
-https://github.com/thoike84/iptv-vn/raw/refs/heads/main/phattai84.txt [DIE 2026-12-27]
+https://github.com/thoike84/iptv-vn/raw/refs/heads/main/phattai84.txt
 https://github.com/utnhan-maker/iptv-list/raw/refs/heads/main/utnhan-iptv [DIE 2026-12-27]
-https://github.com/ZXArkin/my-personal-iptv/raw/refs/heads/iptv-radio/ZXIPTV.m3u [DIE 2026-12-27]
+https://github.com/ZXArkin/my-personal-iptv/raw/refs/heads/iptv-radio/ZXIPTV.m3u
 https://github.com/ZXArkin/my-personal-iptv/raw/refs/heads/iptv-radio/Japan.m3u [DIE 2026-12-27]
 https://github.com/Love4vn/Test/raw/refs/heads/main/IPTV.m3u
 https://github.com/dovietsy/acestreamfb/raw/refs/heads/main/acestreamfb.txt
