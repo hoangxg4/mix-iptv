@@ -12,6 +12,11 @@ on:
       - 'sources.txt' # Tự động kích hoạt chạy khi bạn cập nhật danh sách link nguồn
       - 'xtream_sources.txt' # Tự động chạy khi cập nhật Xtream provider
       - 'stalker_sources.txt' # Tự động chạy khi cập nhật Stalker provider
+      - 'epg_sources.txt'
+      - '*.py'
+      - 'tests/**'
+      - 'pyproject.toml'
+      - '.github/workflows/main.yml'
 
 # Cơ chế chống xung đột: Nếu có job mới kích hoạt, job cũ đang chạy sẽ tự động bị hủy
 concurrency:
