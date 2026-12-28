@@ -930,7 +930,7 @@ class M3UBuilder:
                 session = await self._get_session()
             req_timeout = (
                 max(self.stream_timeout, 6)
-                if use_proxy and is_hls_url
+                if is_hls_url
                 else self.stream_timeout
             )
             async with session.get(clean_url, headers=headers,

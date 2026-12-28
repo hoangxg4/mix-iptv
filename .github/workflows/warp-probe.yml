@@ -6,6 +6,10 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        warp: [true, false]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -25,6 +29,7 @@ jobs:
         run: uv pip install --system -e ".[dev]"
 
       - name: Connect Cloudflare WARP
+        if: matrix.warp
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq wireguard-tools
@@ -47,6 +52,7 @@ jobs:
           SOCKS5_URL: ''
           HTTP_PROXY: ''
         run: |
+          echo "warp=${{ matrix.warp }}"
           python - <<'PY'
           import asyncio, time
           from config import load_config
