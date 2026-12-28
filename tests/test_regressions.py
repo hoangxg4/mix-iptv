@@ -282,7 +282,8 @@ async def test_non_hls_timeout_does_not_trigger_proxy_retry(tmp_path, monkeypatc
         {'url': 'http://example.invalid/stream.php?id=1', 'name': 'T'},
         asyncio.Semaphore(4),
     )
-    assert result is None
+    assert result is not None
+    assert result['_outcome'] == 'timeout'
     assert proxy_calls == []
 
 

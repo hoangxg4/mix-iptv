@@ -50,6 +50,10 @@ _HLS_CONTENT_TYPES = frozenset({
     'audio/mpegurl', 'audio/x-mpegurl',
 })
 _HLS_CHECK_TIMEOUT = 10
+_HLS_SLOW_TIMEOUT = 25
+_AMBIGUOUS_DIE_RUNS = 3
+_SLOW_PASS_PER_HOST = 3
+_MAX_SLOW_RETRIES = 200
 
 
 def _classify_payload(content_type, chunk):
@@ -137,6 +141,10 @@ class M3UBuilder:
         self.health = HealthStore(os.path.join(c['dir'], 'health.json'))
         self.cache = Cache(cache_dir=c['dir'], default_ttl=c['epg_ttl'])
         self.cache_enabled = c['enabled']
+        self.timeout_streak_path = os.path.join(
+            os.path.dirname(self.output_stats) or '.', 'timeout_streaks.json'
+        )
+        self.timeout_streaks = {}
 
         p = self.config.get('proxy', {})
         self.proxy_enabled = p.get('enabled', False)
@@ -196,6 +204,31 @@ class M3UBuilder:
                 headers={'User-Agent': 'Mozilla/5.0'},
             )
         return self._session
+
+    def _load_timeout_streaks(self):
+        """Load consecutive ambiguous-timeout counts persisted across CI runs."""
+        try:
+            with open(self.timeout_streak_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.timeout_streaks = {
+                    str(u): int(n) for u, n in data.items() if int(n) > 0
+                }
+        except (OSError, ValueError, TypeError):
+            self.timeout_streaks = {}
+
+    def _save_timeout_streaks(self):
+        parent = os.path.dirname(self.timeout_streak_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f'{self.timeout_streak_path}.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(self.timeout_streaks, f, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp, self.timeout_streak_path)
+
+    def _clear_timeout_streak(self, url):
+        if url in self.timeout_streaks:
+            del self.timeout_streaks[url]
 
     async def _get_proxy_session(self):
         """Get or create a session routed through the configured SOCKS5 or HTTP proxy.
@@ -912,11 +945,11 @@ class M3UBuilder:
         except Exception:
             return True
 
-    async def _try_link_once(self, data, clean_url, headers, use_proxy=False):
+    async def _try_link_once(self, data, clean_url, headers, use_proxy=False, timeout=None):
         """Try fetching a stream URL once. Returns (data_or_None, retryable_bool).
 
         retryable=True means the failure *might* be geo-blocking and worth
-        retrying via proxy. 404/502/521 and timeouts are fatal (never retry).
+        retrying via proxy. 404/502/521 are fatal; .m3u8 timeouts may be rescued.
 
         After basic HTTP check, also validates HLS content and verifies
         at least one segment exists (catches undead streams where
@@ -929,7 +962,7 @@ class M3UBuilder:
                 session = await self._get_proxy_session()
             else:
                 session = await self._get_session()
-            req_timeout = (
+            req_timeout = timeout or (
                 max(self.stream_timeout, _HLS_CHECK_TIMEOUT)
                 if is_hls_url
                 else self.stream_timeout
@@ -1033,10 +1066,11 @@ class M3UBuilder:
     async def check_single_link(self, data, semaphore):
         """Stream link check: try direct first, retry via proxy on geo-block.
 
-        - 404/502/521 / timeout → immediately dropped (no retry)
-        - 403 / bad content / connector error → retry via proxy once
-        - DNS or connection refused → dropped, no proxy retry
-        - Success → kept
+        - Definitive failures (404/502/521, HTML/JSON, segment 404, refused) → dropped
+        - 403 / bad content → retry via proxy once
+        - Timeout → ambiguous (geo latency): kept at low health rank; only dropped
+          after _AMBIGUOUS_DIE_RUNS consecutive runs
+        - Success → kept, timeout streak cleared
         """
         async with semaphore:
             clean_url, headers = self.parse_url_headers(data['url'])
@@ -1050,8 +1084,76 @@ class M3UBuilder:
                 # 2) Retry via proxy if failure could be geo-blocking
                 result, _ = await self._try_link_once(data, clean_url, headers, use_proxy=True)
 
-            self.health.record(data['url'], data.get('_outcome') or ('online' if result else 'error'))
-            return result
+            outcome = data.get('_outcome') or ('online' if result else 'error')
+            self.health.record(data['url'], outcome)
+            if result is not None:
+                self._clear_timeout_streak(data['url'])
+                data.pop('_ambiguous', None)
+                return result
+            if outcome == 'timeout':
+                streak = self.timeout_streaks.get(data['url'], 0) + 1
+                self.timeout_streaks[data['url']] = streak
+                if streak >= _AMBIGUOUS_DIE_RUNS:
+                    logger.warning("Bỏ link timeout %d lần liên tiếp: %s", streak, data['url'])
+                    return None
+                data['_ambiguous'] = True
+                return data
+            self._clear_timeout_streak(data['url'])
+            return None
+
+    async def _retry_slow_hls(self, items):
+        """Second pass for timed-out .m3u8 links: longer timeout, low per-host concurrency."""
+        timed_out_hls = [
+            item for item in items
+            if item.get('_outcome') == 'timeout'
+            and urlparse(item['url']).path.lower().endswith('.m3u8')
+        ]
+        by_host = {}
+        for item in timed_out_hls:
+            by_host.setdefault(urlparse(item['url']).hostname or '', []).append(item)
+        candidates = []
+        for depth in range(max((len(v) for v in by_host.values()), default=0)):
+            for group in by_host.values():
+                if depth < len(group):
+                    candidates.append(group[depth])
+                    if len(candidates) >= _MAX_SLOW_RETRIES:
+                        break
+            if len(candidates) >= _MAX_SLOW_RETRIES:
+                break
+        if not candidates:
+            return items
+
+        logger.info("Thử lại %d link HLS chậm với timeout %ds...",
+                    len(candidates), _HLS_SLOW_TIMEOUT)
+        host_sems = {}
+        global_sem = asyncio.Semaphore(min(16, self.max_workers))
+
+        async def retry_one(item):
+            host = urlparse(item['url']).hostname or ''
+            host_sem = host_sems.setdefault(host, asyncio.Semaphore(_SLOW_PASS_PER_HOST))
+            async with global_sem, host_sem:
+                clean_url, headers = self.parse_url_headers(item['url'])
+                channel_headers = item.get('headers')
+                if channel_headers:
+                    headers.update(channel_headers)
+                result, retryable = await self._try_link_once(
+                    item, clean_url, headers, use_proxy=False, timeout=_HLS_SLOW_TIMEOUT
+                )
+                if result is None and retryable and self.proxy_enabled and self.proxy_url:
+                    result, _ = await self._try_link_once(
+                        item, clean_url, headers, use_proxy=True, timeout=_HLS_SLOW_TIMEOUT
+                    )
+                outcome = item.get('_outcome') or ('online' if result else 'error')
+                self.health.record(item['url'], outcome)
+                if result is not None:
+                    self._clear_timeout_streak(item['url'])
+                    item.pop('_ambiguous', None)
+                    return result
+                return item
+
+        retried = await asyncio.gather(*(retry_one(it) for it in candidates))
+        by_url = {it['url']: it for it in retried}
+        return [by_url.get(it['url'], it) for it in items]
 
     async def _try_fetch_epg_once(self, epg_url, semaphore, window_start, window_end, use_proxy=False):
         """Try fetching and parsing a single EPG source. Returns compact entries or None."""
@@ -1294,6 +1396,7 @@ class M3UBuilder:
         """
         if not self.unique_links:
             return []
+        self._load_timeout_streaks()
         items = list(self.unique_links.values())
         sem = asyncio.Semaphore(self.max_workers)
         queue = asyncio.Queue()
@@ -1312,8 +1415,10 @@ class M3UBuilder:
                     results.append(res)
 
         await asyncio.gather(*(worker() for _ in range(min(self.max_workers, len(items)))))
-        working = results
-        logger.info("Link check: %d/%d links sống", len(working), len(self.unique_links))
+        working = await self._retry_slow_hls(results)
+        ambiguous = sum(1 for item in working if item.get('_ambiguous'))
+        logger.info("Link check: %d/%d links sống (%d timeout chờ pass 2)",
+                    len(working), len(self.unique_links), ambiguous)
         return working
 
     # -----------------------------------------------------------------------
@@ -1427,6 +1532,7 @@ class M3UBuilder:
         finally:
             await self.close()
             self.health.save()
+            self._save_timeout_streaks()
 
     def _write_trimmed_epg(self, window_start, window_end):
         """Build and write the trimmed EPG window (CPU-bound, run in a thread)."""
