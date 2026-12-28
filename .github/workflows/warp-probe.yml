@@ -1,0 +1,66 @@
+name: WARP VTV Probe
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Connect Cloudflare WARP
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) wgcf_arch=amd64 ;;
+            aarch64) wgcf_arch=arm64 ;;
+            *) echo "unsupported arch: $arch"; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_${wgcf_arch}" -o /tmp/wgcf
+          chmod +x /tmp/wgcf
+          (cd /tmp && ./wgcf register --accept-tos && ./wgcf generate)
+          sudo cp /tmp/wgcf-profile.conf /etc/wireguard/wgcf.conf
+          sudo wg-quick up wgcf
+          curl -fsS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep '^ip='
+          curl -sI --max-time 10 https://vtvgolive-sctvdrm.vtvdigital.vn/manifest/vtv1/playlist-pre_1080p.m3u8 | head -3
+
+      - name: Probe VTV HLS with core
+        env:
+          SOCKS5_URL: ''
+          HTTP_PROXY: ''
+        run: |
+          python - <<'PY'
+          import asyncio, time
+          from config import load_config
+          from m3u_builder import M3UBuilder
+          c = load_config('config.yaml')
+          b = M3UBuilder(c)
+          print('proxy cfg:', c['proxy'], 'stream_timeout:', c['general']['stream_timeout'])
+          urls = [f'https://vtvgolive-sctvdrm.vtvdigital.vn/manifest/{m}/playlist-pre_1080p.m3u8' for m in ['vtv1','vtv2','vtv3','vtv4','vtv5','vtv5tnb','vtv5tn','vtv6tt','vtv7','vtv8','vtv9','vtv6']]
+          async def main():
+              sem = asyncio.Semaphore(16)
+              t0 = time.time()
+              out = await asyncio.gather(*[b.check_single_link({'url': u}, sem) for u in urls])
+              print('elapsed', round(time.time()-t0, 2), 'alive', sum(1 for x in out if x), '/', len(urls))
+              for u, r in zip(urls, out):
+                  print('OK ' if r else 'DROP', u.split('/manifest/')[1].split('/')[0])
+          asyncio.run(main())
+          PY
