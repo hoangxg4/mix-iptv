@@ -49,6 +49,7 @@ _HLS_CONTENT_TYPES = frozenset({
     'application/vnd.apple.mpegurl', 'application/x-mpegurl',
     'audio/mpegurl', 'audio/x-mpegurl',
 })
+_HLS_CHECK_TIMEOUT = 10
 
 
 def _classify_payload(content_type, chunk):
@@ -929,7 +930,7 @@ class M3UBuilder:
             else:
                 session = await self._get_session()
             req_timeout = (
-                max(self.stream_timeout, 6)
+                max(self.stream_timeout, _HLS_CHECK_TIMEOUT)
                 if is_hls_url
                 else self.stream_timeout
             )

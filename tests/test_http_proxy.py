@@ -142,7 +142,7 @@ async def test_hls_proxy_retry_uses_extended_timeout(tmp_path):
         asyncio.Semaphore(4),
     )
     assert result is not None
-    assert seen == [6]
+    assert seen == [10]
 
 
 @pytest.mark.asyncio
@@ -163,7 +163,7 @@ async def test_hls_direct_uses_extended_timeout(tmp_path):
         asyncio.Semaphore(4),
     )
     assert result is not None
-    assert seen == [6]
+    assert seen == [10]
 
 
 @pytest.mark.asyncio
