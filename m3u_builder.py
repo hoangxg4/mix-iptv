@@ -53,7 +53,21 @@ _HLS_CHECK_TIMEOUT = 10
 _HLS_SLOW_TIMEOUT = 25
 _AMBIGUOUS_DIE_RUNS = 3
 _SLOW_PASS_PER_HOST = 3
-_MAX_SLOW_RETRIES = 200
+_MAX_SLOW_RETRIES = 64
+_WEB_PAGE_PATHS = ('/channel/', '/watch/', '/video/', '/page/')
+
+
+def _is_ambiguous_keepable(url):
+    """Only timed-out stream-like URLs survive an ambiguous network failure."""
+    parsed = urlparse(url)
+    path = parsed.path.lower()
+    if path.endswith(('.html', '.htm', '.xhtml')):
+        return False
+    if any(marker in path for marker in _WEB_PAGE_PATHS):
+        return False
+    if path.endswith('/') and not parsed.query:
+        return False
+    return path.endswith(('.m3u8', '.mpd', '.smil', '.ts', '.m3u')) or bool(parsed.query)
 
 
 def _classify_payload(content_type, chunk):
@@ -1091,6 +1105,9 @@ class M3UBuilder:
                 data.pop('_ambiguous', None)
                 return result
             if outcome == 'timeout':
+                if not _is_ambiguous_keepable(data['url']):
+                    self._clear_timeout_streak(data['url'])
+                    return None
                 streak = self.timeout_streaks.get(data['url'], 0) + 1
                 self.timeout_streaks[data['url']] = streak
                 if streak >= _AMBIGUOUS_DIE_RUNS:

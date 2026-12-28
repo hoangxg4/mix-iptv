@@ -212,3 +212,20 @@ async def test_slow_second_pass_spreads_across_hosts(tmp_path, monkeypatch):
     working = await builder._check_all_links()
     slow_urls = [u for t, u in seen if t == _HLS_SLOW_TIMEOUT]
     assert 'https://vtv.test/vtv1.m3u8' in slow_urls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('url,keep', [
+    ('https://vtvgo.vn/channel/vtv1', False),
+    ('https://x.test/watch/vtv1.html', False),
+    ('https://x.test/tv/', False),
+    ('https://vtvgolive-sctvdrm.vtvdigital.vn/manifest/vtv1/playlist-pre_1080p.m3u8', True),
+    ('https://vmttv.dpdns.org/tv360/?id=vtv2', True),
+])
+async def test_web_page_timeouts_are_never_retained(tmp_path, url, keep):
+    builder = _builder(tmp_path)
+    builder._session = _TimeoutSession()
+    data = {'url': url, 'name': 'T'}
+    result = await builder.check_single_link(data, asyncio.Semaphore(2))
+    assert (result is data) is keep
+    assert (url in builder.timeout_streaks) is keep
